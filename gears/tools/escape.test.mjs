@@ -107,6 +107,12 @@ for (let seed = 1; seed <= 100; ++seed)
     }
     // the fork points at the wheel when level
     if (Math.abs(Math.cos(fork.phase)*ux + Math.sin(fork.phase)*uy - 1) > 1e-9) fail('the fork lies along the line from the wheel', seed);
+    // break the escape wheel itself and the fork and balance, with nothing left to move them, come to rest
+    const own = generateMachine(seed), ownWheel = own.parts.find(p => p.kind === 'escape');
+    machineBreak(own, ownWheel.id, 3);
+    for (const p of own.parts)
+        if (p.parent === ownWheel.id && Math.abs(machineAngle(own, p.id, 40) - machineAngle(own, p.id, 41)) > 1e-5)
+            fail('fork and balance stop when their escape wheel is broken', seed);
     // stop the train under it and it comes to rest
     machineBreak(m, e.parent, 3);
     if (Math.abs(machineAngle(m, fork.id, 40) - machineAngle(m, fork.id, 41)) > 1e-6 ||

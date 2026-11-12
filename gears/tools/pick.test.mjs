@@ -1,12 +1,12 @@
 // Picking a gear with a ray, and the plan for how it shatters: only pieces with nothing in front of them fly.
 import {loadBlock, check, done} from './block.mjs';
 
-const {generateMachine, machinePick, machineCoveredAt, machineBreak, shatterPlan, gearRootR, layerZ, AXLE_R, GEAR_THICK}
+const {segmentDistance, generateMachine, machinePick, machineCoveredAt, machineBreak, shatterPlan, gearRootR, layerZ, AXLE_R, GEAR_THICK}
     = loadBlock('SIM');
 
 const fails = {};
 const fail = (label, seed) => (fails[label] ||= []).push(seed);
-let coveredSeen = 0, cutSeen = 0, dustSeen = 0, bigSeen = 0;
+let coveredSeen = 0, cutSeen = 0, dustSeen = 0, bigSeen = 0, bandsSeen = 0;
 
 for (let seed = 1; seed <= 20; ++seed)
 {
@@ -18,8 +18,9 @@ for (let seed = 1; seed <= 20; ++seed)
         const covered = machineCoveredAt(m, p.x, p.y, p.layer);
         // written out again: is any living part on a higher layer over this point?
         const over = parts.some(q => q.alive && q.layer > p.layer && Math.hypot(q.x - p.x, q.y - p.y) < q.outerR);
-        if (covered !== over) fail('covered means a higher part is over the point', seed);
-        if (covered ? !(hit >= 0 && parts[hit].layer > p.layer) : hit !== p.id) fail('a ray down an axle hits the frontmost gear there', seed);
+        const band = m.belts.some(b => b.layer > p.layer && segmentDistance(p.x, p.y, b.x1, b.y1, b.x2, b.y2) < b.reach);
+        if (covered !== (over || band)) fail('covered means a higher part or a band is over the point', seed);
+        if (over ? !(hit >= 0 && parts[hit].layer > p.layer) : hit !== p.id) fail('a ray down an axle hits the frontmost gear there', seed);
         if (covered) ++coveredSeen;
         // just inside the rim, from an angle
         const x = p.x + p.outerR*.9, front = layerZ(p.layer) + GEAR_THICK;
@@ -30,6 +31,16 @@ for (let seed = 1; seed <= 20; ++seed)
     if (machinePick(m, 0, 0, 5, 1, 0, 0) !== -1) fail('a ray along the plate hits nothing', seed);
     if (machinePick(m, 0, 0, 5, 0, 0, 1) !== -1) fail('a ray pointing away hits nothing', seed);
     if (machinePick(m, 0, 0, -5, 0, 0, -1) !== -1) fail('a ray from behind the plate hits nothing', seed);
+
+    // a band counts as something in front, for as long as both its pulleys stand
+    for (const b of m.belts)
+    {
+        const mx = (b.x1 + b.x2)/2, my = (b.y1 + b.y2)/2;
+        if (!machineCoveredAt(m, mx, my, b.layer - 1)) fail('a band covers what is under it', seed);
+        ++bandsSeen;
+    }
+    const underBand = (x, y, layer) => m.belts.some(b => b.layer > layer && parts[b.from].alive && parts[b.to].alive &&
+        segmentDistance(x, y, b.x1, b.y1, b.x2, b.y2) < b.reach);
 
     // the plan
     for (const p of parts)
@@ -56,6 +67,7 @@ for (let seed = 1; seed <= 20; ++seed)
                     const x = p.x + r*Math.cos(a + 1.3), y = p.y + r*Math.sin(a + 1.3);
                     if (parts.some(q => q.alive && q.layer > p.layer && q.axle !== p.axle && Math.hypot(q.x - x, q.y - y) < q.outerR))
                         fail('a flying piece has nothing in front of it', seed);
+                    if (underBand(x, y, p.layer)) fail('a flying piece is not under a band', seed);
                 }
             }
             else ++dustSeen;
@@ -68,6 +80,15 @@ for (let seed = 1; seed <= 20; ++seed)
         if (!above.length && plan.some(s => s.big && s.rMin)) fail('pieces are whole when nothing shares the axle in front', seed);
     }
 
+    // a snapped band covers nothing
+    for (const b of m.belts)
+    {
+        const snapped = generateMachine(seed), mx = (b.x1 + b.x2)/2, my = (b.y1 + b.y2)/2;
+        const before = snapped.parts.some(q => q.layer > b.layer - 1 && Math.hypot(q.x - mx, q.y - my) < q.outerR);
+        machineBreak(snapped, b.to, 1);
+        if (!before && machineCoveredAt(snapped, mx, my, b.layer - 1)) fail('a snapped band covers nothing', seed);
+    }
+
     // a broken part can not be picked again
     const target = parts.find(p => machinePick(m, p.x, p.y, 50, 0, 0, -1) === p.id);
     machineBreak(m, target.id, 1);
@@ -76,6 +97,7 @@ for (let seed = 1; seed <= 20; ++seed)
 }
 for (const label in fails)
     check(false, `${label} (seeds ${fails[label].slice(0, 6).join(', ')}, ${fails[label].length} in all)`);
+check(bandsSeen > 10, `bands come up (${bandsSeen})`);
 check(coveredSeen > 50 && bigSeen > 500 && cutSeen > 50 && dustSeen > 200,
     `the cases all come up: covered ${coveredSeen}, flying ${bigSeen}, cut back ${cutSeen}, dust ${dustSeen}`);
 

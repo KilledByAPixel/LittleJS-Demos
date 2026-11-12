@@ -263,7 +263,7 @@ function generateMachine(seed, target = PART_TARGET)
                 const shared = {teeth: 0, style: 'solid', accent: 'none', tone: 0, alpha: a, ratio: q.ratio};
                 const wheel = place({...shared, kind: 'escape', teeth: ESCAPE_TEETH, r: ESCAPE_ROOT, outerR: ESCAPE_TIP,
                     parent: q.id, link: 'axle', phase: random()*2*Math.PI}, q.x, q.y, layer, q.axle);
-                // the fork lies along the line from the wheel when level, and its short axle stops under the balance
+                // the fork lies along the line from the wheel when level, and its axle is a short one, no taller than it
                 const fork = place({...shared, kind: 'fork', r: FORK_REACH, outerR: FORK_REACH, parent: wheel.id,
                     link: 'escapement', phase: a}, fx, fy, layer, -1);
                 axles[fork.axle].capZ = FORK_THICK + .02;
@@ -409,16 +409,18 @@ function machineSubtree(machine, id)
 
 // Break a part. It is gone, and what it drove is cut loose to wind down: those parts move to a new group that takes
 // over from the old one's angle at this instant, so nothing jumps. A part already coasting in a cut branch keeps
-// the group it has. Returns the ids that are left without a drive.
+// the group it has. The broken part joins the new group too: nothing draws it any more, but an escape wheel's fork
+// and balance are moved by its angle, and have to come to rest with the rest. Returns the ids left without a drive.
 function machineBreak(machine, id, t)
 {
     const p = machine.parts[id];
     if (!p || !p.alive) return [];
     p.alive = false;
     const cut = machineSubtree(machine, id);
-    if (!p.group && cut.length)
+    if (!p.group)
     {
         const group = machine.groups.push({a0: groupAngle(machine, 0, t), t0: t, tau: WIND_DOWN}) - 1;
+        p.group = group;
         for (const k of cut)
             if (!machine.parts[k].group) machine.parts[k].group = group;
     }
@@ -700,11 +702,16 @@ function machinePick(machine, ox, oy, oz, dx, dy, dz, t = Infinity)
     return best;
 }
 
-// is a living part on a higher layer standing in front of this point? One axle's parts can be left out
+// Is something standing in front of this point: a living part on a higher layer, or the band of a belt on one, for
+// as long as both its pulleys stand? One axle's parts can be left out.
 function machineCoveredAt(machine, x, y, layer, exceptAxle = -1)
 {
     for (const q of machine.parts)
         if (q.alive && q.layer > layer && q.axle !== exceptAxle && Math.hypot(q.x - x, q.y - y) < q.outerR)
+            return true;
+    for (const b of machine.belts)
+        if (b.layer > layer && machine.parts[b.from].alive && machine.parts[b.to].alive &&
+            segmentDistance(x, y, b.x1, b.y1, b.x2, b.y2) < b.reach)
             return true;
     return false;
 }
@@ -894,6 +901,28 @@ function cinematicBreakTarget(machine)
             best = p.id, bestSize = size;
     }
     return best >= 0 ? best : nearest;
+}
+
+// How far back the live camera has to stand to keep the whole plate in the window, looking at the plate's middle from
+// off to one side by yaw and above by pitch. Seen from an angle the near corners come forward and spread, so the
+// answer is worked out corner by corner: each has to be inside the view's width and its height, and the furthest
+// back any of them asks for is where the camera goes. halfTan is the tangent of half the view's upright angle.
+const CAMERA_TARGET_Z = .6;        // the camera looks at the middle of the gears, a little in front of the plate
+
+function plateFitDistance(yaw, pitch, aspect, halfTan)
+{
+    // the camera's own axes: back toward it, and right and up across its view
+    const bx = Math.sin(yaw)*Math.cos(pitch), by = Math.sin(pitch), bz = Math.cos(yaw)*Math.cos(pitch);
+    const flat = Math.hypot(bx, bz), rx = bz/flat, rz = -bx/flat;
+    const ux = by*rz, uy = bz*rx - bx*rz, uz = -by*rx;
+    let distance = 0;
+    for (let corner = 0; corner < 4; ++corner)
+    {
+        const x = (corner & 1 ? 1 : -1)*PLATE_W/2, y = (corner & 2 ? 1 : -1)*PLATE_H/2, z = -CAMERA_TARGET_Z;
+        const toward = x*bx + y*by + z*bz, across = Math.abs(x*rx + z*rz), upward = Math.abs(x*ux + y*uy + z*uz);
+        distance = Math.max(distance, toward + across/(halfTan*aspect), toward + upward/halfTan);
+    }
+    return distance;
 }
 
 // SIM END
@@ -1531,8 +1560,8 @@ function shatterPart(id)
     shatterLightAge = 0;
 }
 
-// a speck of metal thrown off a break, heading the way of angle a. It flies only where nothing is in front of it,
-// and otherwise just crumbles away where it is
+// a speck of metal thrown off a break, heading the way of angle a. It flies out only where nothing is in front of
+// it, and otherwise just drops a little way and shrinks to nothing
 function spawnDust(metal, x, y, z, layer, a, random)
 {
     const free = !machineCoveredAt(machine, x, y, layer), size = .03 + .05*random();
@@ -1547,7 +1576,7 @@ function spawnDust(metal, x, y, z, layer, a, random)
 }
 
 // Pieces leave straight toward the camera until they are in front of every layer, and only then start to tumble
-// and fall, so nothing swings through the gears still standing around it. Plain throwing, no collisions.
+// and fall, so they are clear of the gears still standing before they turn. Plain throwing, no collisions.
 function updateShards(dt)
 {
     for (let i = shards.length; i--;)
@@ -1592,7 +1621,7 @@ function clickGear()
 }
 
 // The camera looks at the plate a little from the side and above, so the layers stand apart, and drifts slowly. It
-// sits far enough back that the plate fills the window, whatever shape the window is.
+// stands just far enough back that every gear stays in the window, whatever shape the window is.
 const FREE_CAM_SPEED = 6, FREE_CAM_FAST = 20, FREE_CAM_TURN = .004;
 const freeCamPos = vec3(), freeLook = {yaw: 0, pitch: 0};
 let camFocus = 20; // how far the camera is from what it looks at, for the depth of field
@@ -1612,12 +1641,12 @@ function frameCamera()
         camFocus = forward.z < -.05 ? clamp(-freeCamPos.z/forward.z, 1, 60) : 60;
         return;
     }
-    const half = Math.tan(CAM_FOV/2), margin = .97;
-    const distance = margin*Math.max(PLATE_H/2/half, PLATE_W/2/(half*aspect));
+    const half = Math.tan(CAM_FOV/2);
     if (cinematicMode)
     {
-        // the film's own path; its last shot is as far back as shows the whole plate in this window
-        cineData.whole = distance;
+        // the film's own path; its last shot is as far back as shows the whole plate in this window, from where
+        // that shot looks at it
+        cineData.whole = plateFitDistance(.115, .09, aspect, half);
         const c = cineCameraAt(machineTime, cineData), target = vec3(c.tx, c.ty, c.tz);
         camera.pos = vec3(c.x, c.y, c.z);
         camera.lookAt(target);
@@ -1626,8 +1655,8 @@ function frameCamera()
     }
     const yaw = .16*Math.sin(machineTime*.19) + .1, pitch = .1 + .07*Math.sin(machineTime*.13 + 1);
     // ?look=x,y,distance holds the camera on one spot of the plate, for a close look at a mesh
-    const look = lookAt || vec3(0, 0, distance);
-    const target = vec3(lookAt ? look.x : 0, lookAt ? look.y : 0, .6), d = look.z;
+    const look = lookAt || vec3(0, 0, plateFitDistance(yaw, pitch, aspect, half));
+    const target = vec3(lookAt ? look.x : 0, lookAt ? look.y : 0, CAMERA_TARGET_Z), d = look.z;
     camera.pos = target.add(vec3(d*Math.sin(yaw)*Math.cos(pitch), d*Math.sin(pitch), d*Math.cos(yaw)*Math.cos(pitch)));
     camera.lookAt(target);
     camFocus = d;
@@ -1778,7 +1807,7 @@ function gameRenderPost()
     drawTextScreen('LittleJS', vec2(mainCanvasSize.x - size, y), size, rgb(1,1,1,.75), 0, BLACK, 'right');
 }
 
-// big italic line with a smaller line under it, low on the plate where the gears thin out
+// big italic line with a smaller line under it, over the middle of the machine
 function drawCard(alpha, line1, line2)
 {
     const size = mainCanvasSize.y/9, x = mainCanvasSize.x/2, y = mainCanvasSize.y*.42;
