@@ -890,19 +890,77 @@ function clickGear()
 }
 
 // The camera looks at the plate a little from the side and above, so the layers stand apart, and drifts slowly. It
-// sits far enough back that the whole plate fits, whatever shape the window is.
+// sits far enough back that the plate fills the window, whatever shape the window is.
+const FREE_CAM_SPEED = 6, FREE_CAM_FAST = 20, FREE_CAM_TURN = .004;
+const freeCamPos = vec3(), freeLook = {yaw: 0, pitch: 0};
+let camFocus = 20; // how far the camera is from what it looks at, for the depth of field
+
 function frameCamera()
 {
     const camera = render3D.camera, aspect = mainCanvasSize.x/mainCanvasSize.y;
-    const half = Math.tan(CAM_FOV/2), margin = 1.1;
+    camera.fov = CAM_FOV;
+    if (freeCam)
+    {
+        const {yaw, pitch} = freeLook;
+        const forward = vec3(-Math.sin(yaw)*Math.cos(pitch), Math.sin(pitch), -Math.cos(yaw)*Math.cos(pitch));
+        camera.pos = freeCamPos.copy();
+        camera.lookAt(freeCamPos.add(forward));
+        // focus on the plate where the camera is looking, if it is looking at it
+        camFocus = forward.z < -.05 ? clamp(-freeCamPos.z/forward.z, 1, 60) : 60;
+        return;
+    }
+    const half = Math.tan(CAM_FOV/2), margin = .97;
     const distance = margin*Math.max(PLATE_H/2/half, PLATE_W/2/(half*aspect));
     const yaw = .16*Math.sin(machineTime*.19) + .1, pitch = .1 + .07*Math.sin(machineTime*.13 + 1);
-    camera.fov = CAM_FOV;
     // ?look=x,y,distance holds the camera on one spot of the plate, for a close look at a mesh
     const look = lookAt || vec3(0, 0, distance);
-    const target = vec3(lookAt ? look.x : 0, lookAt ? look.y : 0, 0), d = look.z;
+    const target = vec3(lookAt ? look.x : 0, lookAt ? look.y : 0, .6), d = look.z;
     camera.pos = target.add(vec3(d*Math.sin(yaw)*Math.cos(pitch), d*Math.sin(pitch), d*Math.cos(yaw)*Math.cos(pitch)));
     camera.lookAt(target);
+    camFocus = d;
+}
+
+// F: fly the camera by hand. WASD or arrows move, drag looks, Q and E go down and up, Shift is faster
+function toggleFreeCam()
+{
+    freeCam = !freeCam;
+    const camera = render3D.camera, look = vec3(0, 0, .6).subtract(camera.pos).normalize();
+    freeCamPos.set(camera.pos.x, camera.pos.y, camera.pos.z);
+    Object.assign(freeLook, {yaw: Math.atan2(-look.x, -look.z), pitch: Math.asin(look.y)});
+}
+
+function updateFreeCam()
+{
+    if (mouseIsDown(0))
+    {
+        freeLook.yaw -= mouseDeltaScreen.x*FREE_CAM_TURN;
+        freeLook.pitch = clamp(freeLook.pitch - mouseDeltaScreen.y*FREE_CAM_TURN, -1.4, 1.4);
+    }
+    const {yaw, pitch} = freeLook, move = keyDirection();
+    const speed = (keyIsDown('ShiftLeft') || keyIsDown('ShiftRight') ? FREE_CAM_FAST : FREE_CAM_SPEED)/60;
+    const forward = vec3(-Math.sin(yaw)*Math.cos(pitch), Math.sin(pitch), -Math.cos(yaw)*Math.cos(pitch));
+    const right = vec3(Math.cos(yaw), 0, -Math.sin(yaw));
+    const climb = (keyIsDown('KeyE') ? 1 : 0) - (keyIsDown('KeyQ') ? 1 : 0);
+    const step = forward.scale(move.y).add(right.scale(move.x)).add(vec3(0, climb, 0)).scale(speed);
+    // never through the plate
+    freeCamPos.set(freeCamPos.x + step.x, freeCamPos.y + step.y, Math.max(layerZ(LAYER_COUNT) + .5, freeCamPos.z + step.z));
+}
+
+// The picture as a whole: a lens that is sharp on the plate and soft in front of and behind it, which shows when
+// the camera is close; a glow on the brightest glints; and a vignette to hold the eye in the middle.
+function buildPost()
+{
+    render3D.depthTexture = true;
+    new PostProcessPlugin(postProcessEffects(postProcessDepthOfField('focus', 'focusRange', 7), postProcessGlow(.8, .55, 7),
+        postProcessVignette(.6, 2.2)));
+    updatePost();
+}
+
+function updatePost()
+{
+    // the sharp part is deeper the farther back the camera is, as with a real lens
+    postProcess.values.focus = camFocus;
+    postProcess.values.focusRange = camFocus*.22;
 }
 
 function buildLights()
@@ -936,7 +994,9 @@ function gameInit()
     const asked = +new URLSearchParams(location.search).get('seed');
     machine = generateMachine(asked || (cinematicMode || recordMode ? 1 : 1 + Math.floor(Math.random()*1e6)));
     buildMachineObjects(machine);
-    if (cinematicMode) hudVisible = false;
+    buildPost();
+    titleStart = .3;
+    if (cinematicMode) hudVisible = false, titleStart = .5;
     updateMachineObjects(machineTime);
     frameCamera();
 }
@@ -946,7 +1006,11 @@ function gameUpdate()
     const dt = slowMo ? 1/300 : 1/60;
     if (!cinematicMode)
     {
-        if (mouseWasPressed(0) && !freeCam) clickGear();
+        if (keyWasPressed('KeyH')) hudVisible = !hudVisible;
+        if (keyWasPressed('Space')) slowMo = !slowMo;
+        if (keyWasPressed('KeyF')) toggleFreeCam();
+        if (freeCam) updateFreeCam();
+        else if (mouseWasPressed(0)) clickGear();
         // a new machine: right click, R, or a tap with two fingers
         if (mouseWasPressed(2) || keyWasPressed('KeyR') || twoFingerTap)
             rerollMachine(1 + Math.floor(Math.random()*1e6));
@@ -957,6 +1021,7 @@ function gameUpdate()
     updateShards(dt);
     if (machineTime > meshEvictAt) evictGearMeshes();
     frameCamera();
+    updatePost();
 }
 
 function gameUpdatePost() {}
@@ -968,6 +1033,29 @@ function gameRenderPost()
     if (lastFrameTime)
         fpsSmooth = lerp(fpsSmooth, 1e3/Math.max(now - lastFrameTime, 1), .05);
     lastFrameTime = now;
+
+    // the title: fades in over a second, holds three, fades out over two
+    const titleAge = time - titleStart;
+    if (titleAge > 0 && titleAge < 6)
+        drawCard(Math.min(titleAge, 1, (6 - titleAge)/2), 'Clockwork', 'a machine of gears in LittleJS');
+
+    if (!hudVisible) return;
+    const size = Math.round(mainCanvasSize.y/40), y = mainCanvasSize.y - size*1.4;
+    if (freeCam)
+        drawTextScreen('free cam:  WASD move   drag to look   Q/E down/up   Shift faster   F back', vec2(size, size*1.4),
+            size*.8, rgb(1,1,1,.75), 0, BLACK, 'left');
+    const text = (freeCam ? '' : 'click a gear   right click for a new machine   ') + (recordMode ? '' : `${Math.round(fpsSmooth)} fps`);
+    drawTextScreen(text, vec2(size, y), size, rgb(1,1,1,.75), 0, BLACK, 'left');
+    drawTextScreen('LittleJS', vec2(mainCanvasSize.x - size, y), size, rgb(1,1,1,.75), 0, BLACK, 'right');
+}
+
+// big italic line with a smaller line under it, low on the plate where the gears thin out
+function drawCard(alpha, line1, line2)
+{
+    const size = mainCanvasSize.y/9, x = mainCanvasSize.x/2, y = mainCanvasSize.y*.42;
+    const outline = rgb(0,0,0,alpha*.6);
+    drawTextScreen(line1, vec2(x, y), size, rgb(1,.95,.88,alpha*.95), size*.06, outline, 'center', 'Georgia, serif', 'italic');
+    drawTextScreen(line2, vec2(x, y + size*.85), size*.3, rgb(1,.93,.85,alpha*.9), size*.03, outline, 'center', 'Georgia, serif');
 }
 
 ///////////////////////////////////////////////////////////////////////////////
