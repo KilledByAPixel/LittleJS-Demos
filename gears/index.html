@@ -360,10 +360,12 @@ function gearWindows(teeth, style)
 // two steps. The boss stands a little proud and the web between hub and rim is sunk, as on a real wheel, so each
 // gear catches the light on more than one level. Every vertex of one sample is shared with the next, so the surface
 // is closed, and where an opening has no width its walls vanish into the face.
+// rMin cuts the middle out of a piece: a shard of a wheel that had a pinion in front of it keeps only the metal
+// outside the pinion's reach. Everything inside that radius is drawn in to it, and the cut gets a wall.
 const GEAR_BOSS = .035;            // how far the hub stands proud of the rim
 const GEAR_WEB = .62;              // the sunk web's thickness, as a share of the gear's
 
-function gearMeshData(teeth, style, a0 = 0, a1 = 2*Math.PI)
+function gearMeshData(teeth, style, a0 = 0, a1 = 2*Math.PI, rMin = 0)
 {
     const windows = gearWindows(teeth, style), pitch = 2*Math.PI/teeth, whole = a1 - a0 > 2*Math.PI - 1e-9;
     const root = gearRootR(teeth), boss = windows.hub - .03, step = windows.rim + (root - windows.rim)*.3;
@@ -436,6 +438,15 @@ function gearMeshData(teeth, style, a0 = 0, a1 = 2*Math.PI)
         // an opening thinner than a hair is closed, so its two walls never lie on top of each other
         const inner = windows.inner(at), outer = windows.outer(at);
         r = [AXLE_R, boss, inner, outer - inner < 1e-5 ? inner : outer, step, gearProfileRadius(teeth, at)];
+        // the height of the metal at the cut: that of the first strip that still has some width here
+        let cutZ = z1;
+        if (rMin)
+        {
+            for (let k = 0; k < 5; ++k) r[k] = Math.max(r[k], rMin);
+            for (let k = 3; k >= 0; --k)
+                if (r[stripFrom[k] + 1] - r[stripFrom[k]] > 1e-9) cutZ = stripZ[k];
+            r.cutZ = cutZ;
+        }
         if (last)
         {
             for (let k = 0; k < 4; ++k)
@@ -445,11 +456,15 @@ function gearMeshData(teeth, style, a0 = 0, a1 = 2*Math.PI)
                 quad(last[i]*lastC, last[i]*lastS, z, last[j]*lastC, last[j]*lastS, z, r[j]*c, r[j]*s, z, r[i]*c, r[i]*s, z);
                 quad(r[i]*c, r[i]*s, z0, r[j]*c, r[j]*s, z0, last[j]*lastC, last[j]*lastS, z0, last[i]*lastC, last[i]*lastS, z0);
             }
-            wall(0, z0, zBoss, true);       // the axle hole
-            wall(1, zWeb, zBoss, false);    // the step down off the boss
+            if (rMin) // the cut, as high as the metal stands at each end of it
+                quad(r[0]*c, r[0]*s, z0, last[0]*lastC, last[0]*lastS, z0, last[0]*lastC, last[0]*lastS, last.cutZ, r[0]*c, r[0]*s, cutZ);
+            else wall(0, z0, zBoss, true);  // the axle hole
+            if (r[1] > rMin)
+                wall(1, zWeb, zBoss, false); // the step down off the boss
             if (last[3] - last[2] > 1e-9 || r[3] - r[2] > 1e-9)
                 wall(2, z0, zWeb, false), wall(3, z0, zWeb, true); // the two sides of an opening, where it has width
-            wall(4, zWeb, z1, true);        // the step up to the rim
+            if (r[4] > rMin)
+                wall(4, zWeb, z1, true);    // the step up to the rim
             wall(5, z0, z1, false);         // the teeth
         }
         else if (!whole) cap(c, s, r, false);
@@ -457,6 +472,61 @@ function gearMeshData(teeth, style, a0 = 0, a1 = 2*Math.PI)
     }
     if (!whole) cap(lastC, lastS, last, true);
     return {positions, normals, uvs, indices};
+}
+
+// Which living gear a ray hits first, by its front face taken as a plain disc: the id, or -1. The ray has to be
+// coming from in front of the plate. A part that has not been set in place yet at time t can not be picked.
+function machinePick(machine, ox, oy, oz, dx, dy, dz, t = Infinity)
+{
+    let best = -1, bestDistance = Infinity;
+    if (!(dz < -1e-9)) return best;
+    for (const p of machine.parts)
+    {
+        if (!p.alive || p.bornAt > t) continue;
+        const distance = (layerZ(p.layer) + GEAR_THICK - oz)/dz;
+        if (distance <= 0 || distance >= bestDistance) continue;
+        if (Math.hypot(ox + dx*distance - p.x, oy + dy*distance - p.y) < p.outerR)
+            best = p.id, bestDistance = distance;
+    }
+    return best;
+}
+
+// is a living part on a higher layer standing in front of this point? One axle's parts can be left out
+function machineCoveredAt(machine, x, y, layer, exceptAxle = -1)
+{
+    for (const q of machine.parts)
+        if (q.alive && q.layer > layer && q.axle !== exceptAxle && Math.hypot(q.x - x, q.y - y) < q.outerR)
+            return true;
+    return false;
+}
+
+// How a gear breaks. A whole gear can not leave a crowded machine without passing through something, so it goes in
+// six uneven sectors, and each is looked at on its own: a sector with nothing in front of it flies out toward the
+// camera as a piece, and one with something in front of it only crumbles to dust where it is. If a gear sharing the
+// axle stands in front, the pieces are cut back to the metal outside its reach. angle is how far the gear has
+// turned, the sectors' own angles are in the gear's frame.
+function shatterPlan(machine, id, seed, angle = 0)
+{
+    const p = machine.parts[id], random = simRandom(seed*31 + id*7 + 1), plan = [], widths = [];
+    let sum = 0, rMin = 0;
+    for (let k = 0; k < 6; ++k) sum += widths[k] = .6 + random();
+    for (const q of machine.parts)
+        if (q.alive && q.axle === p.axle && q.layer > p.layer) rMin = Math.max(rMin, q.outerR + .03);
+    const root = gearRootR(p.teeth), room = rMin < root - .12, inside = Math.max(rMin, AXLE_R*1.5);
+    for (let k = 0, a0 = random()*2*Math.PI; k < 6; ++k)
+    {
+        const a1 = a0 + widths[k]/sum*2*Math.PI, mid = (a0 + a1)/2 + angle;
+        let big = room;
+        for (const r of [inside, p.outerR*.5, (inside + p.outerR)/2, p.outerR])
+        for (const a of [a0 + angle, mid, a1 + angle])
+            if (r >= inside && machineCoveredAt(machine, p.x + r*Math.cos(a), p.y + r*Math.sin(a), p.layer, p.axle))
+                big = false;
+        const out = 1 + 1.5*random();
+        plan.push({a0, a1, big, rMin: big ? rMin : 0, vx: out*Math.cos(mid), vy: out*Math.sin(mid),
+            vz: big ? 6 + 4*random() : 0, spin: [(random() - .5)*8, (random() - .5)*8, (random() - .5)*4]});
+        a0 = a1;
+    }
+    return plan;
 }
 
 // SIM END
@@ -606,6 +676,100 @@ function updateMachineObjects(t)
     }
 }
 
+///////////////////////////////////////////////////////////////////////////////
+// SHATTER - a clicked gear breaks into the pieces the sim planned for it
+
+const SHARD_GRAVITY = 24;
+const SHARD_CLEAR_Z = layerZ(LAYER_COUNT - 1) + GEAR_THICK + .45; // in front of every layer: free to tumble and fall
+const DUST_PER_SECTOR = 9, DUST_LIFE = .9;
+const shards = [];
+let dustMesh, shatterLight, shatterLightAge = 9;
+
+function shatterPart(id)
+{
+    const p = machine.parts[id];
+    if (!p || !p.alive || !partObjects[id]) return;
+    const angle = machineAngle(machine, id, machineTime), metal = partMetal(machine, id);
+    const plan = shatterPlan(machine, id, machine.seed, angle), random = simRandom(machine.seed*13 + id);
+    machineBreak(machine, id, machineTime);
+    partObjects[id].destroy();
+    partObjects[id] = undefined;
+    const z = layerZ(p.layer);
+    for (const sector of plan)
+    {
+        if (sector.big)
+        {
+            // a piece of the gear itself, cut along the sector's edges, starting exactly where it was
+            const mesh = meshFromData(gearMeshData(p.teeth, p.style, sector.a0, sector.a1, sector.rMin));
+            const o = new EngineObject3D(vec3(p.x, p.y, z), mesh);
+            o.rotation3D = vec3(0, 0, angle);
+            setMetal(o, metal);
+            shards.push({o, mesh, vx: sector.vx, vy: sector.vy, vz: sector.vz, spin: sector.spin, life: 6});
+        }
+        // dust along the break: specks of the same metal, which fly only where nothing is in front of them
+        for (let k = 0; k < DUST_PER_SECTOR; ++k)
+        {
+            const a = sector.a0 + (sector.a1 - sector.a0)*random() + angle;
+            const r = p.outerR*(.25 + .75*Math.sqrt(random())), x = p.x + r*Math.cos(a), y = p.y + r*Math.sin(a);
+            const free = !machineCoveredAt(machine, x, y, p.layer), size = .03 + .05*random();
+            const o = new EngineObject3D(vec3(x, y, z + GEAR_THICK*random()), dustMesh);
+            o.scale3D = vec3(size);
+            o.rotation3D = vec3(random()*6, random()*6, random()*6);
+            o.castShadow = false;
+            setMetal(o, metal);
+            shards.push({o, dust: size, vx: (free ? 2 : .5)*Math.cos(a)*random(), vy: (free ? 2 : .5)*Math.sin(a)*random(),
+                vz: free ? 2 + 6*random() : 0, spin: [random()*20 - 10, random()*20 - 10, 0],
+                life: DUST_LIFE*(.5 + .5*random())*(free ? 1.6 : 1)});
+        }
+    }
+    // a glint where it broke
+    shatterLight.pos3D = vec3(p.x, p.y, z + 1.2);
+    shatterLightAge = 0;
+}
+
+// Pieces leave straight toward the camera until they are in front of every layer, and only then start to tumble
+// and fall, so nothing swings through the gears still standing around it. Plain throwing, no collisions.
+function updateShards(dt)
+{
+    for (let i = shards.length; i--;)
+    {
+        const shard = shards[i], o = shard.o, pos = o.pos3D, clear = pos.z >= SHARD_CLEAR_Z || !shard.vz;
+        if (clear)
+        {
+            shard.vy -= SHARD_GRAVITY*dt;
+            const [sx, sy, sz] = shard.spin, turn = o.rotation3D;
+            o.rotation3D = vec3(turn.x + sx*dt, turn.y + sy*dt, turn.z + sz*dt);
+            o.pos3D = vec3(pos.x + shard.vx*dt, pos.y + shard.vy*dt, pos.z + shard.vz*dt);
+        }
+        else o.pos3D = vec3(pos.x, pos.y, pos.z + shard.vz*dt);
+        shard.life -= dt;
+        // dust shrinks away as it goes
+        if (shard.dust) o.scale3D = vec3(shard.dust*clamp(shard.life/.3, 0, 1));
+        if (shard.life <= 0 || o.pos3D.y < -PLATE_H*1.2)
+        {
+            o.destroy();
+            shard.mesh && shard.mesh.dispose();
+            shards.splice(i, 1);
+        }
+    }
+    shatterLightAge += dt;
+    shatterLight.intensity = 5*Math.max(0, 1 - shatterLightAge/.22)**2;
+}
+
+function clearShards()
+{
+    for (const shard of shards) shard.o.destroy(), shard.mesh && shard.mesh.dispose();
+    shards.length = 0;
+}
+
+// the gear under the mouse or finger, by a ray from the camera through it
+function clickGear()
+{
+    const ray = render3D.screenToRay(mousePosScreen), o = ray.origin, d = ray.direction;
+    const id = machinePick(machine, o.x, o.y, o.z, d.x, d.y, d.z, machineTime);
+    id >= 0 && shatterPart(id);
+}
+
 // The camera looks at the plate a little from the side and above, so the layers stand apart, and drifts slowly. It
 // sits far enough back that the whole plate fits, whatever shape the window is.
 function frameCamera()
@@ -639,6 +803,8 @@ function buildLights()
     // two small lamps close in, for glints that travel over the teeth as they turn
     new Light3D(vec3(-8, 5, 6), 24, rgb(1, .82, .6), 1.3);
     new Light3D(vec3(9, -4, 4), 15, rgb(.55, .7, 1), .7);
+    shatterLight = new Light3D(vec3(), 7, rgb(1, .9, .7), 0);
+    dustMesh = buildBox(vec3(1, 1, .35));
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -658,8 +824,11 @@ function gameInit()
 
 function gameUpdate()
 {
-    machineTime += slowMo ? 1/300 : 1/60;
+    const dt = slowMo ? 1/300 : 1/60;
+    if (mouseWasPressed(0) && !freeCam && !cinematicMode) clickGear();
+    machineTime += dt;
     updateMachineObjects(machineTime);
+    updateShards(dt);
     frameCamera();
 }
 
