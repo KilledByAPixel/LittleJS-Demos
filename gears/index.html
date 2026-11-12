@@ -1,0 +1,88 @@
+<!DOCTYPE html><head>
+<title>Clockwork - LittleJS</title>
+<meta charset=utf-8>
+</head><body style=background:#000>
+<!-- LittleJS (a copy of the release build this demo was made with) -->
+<script src=littlejs.js></script>
+<script>
+'use strict';
+
+///////////////////////////////////////////////////////////////////////////////
+// Clockwork: a machine of gears in the manner of an old watch movement, made up fresh from a seed. Every gear is
+// turned by the one before it, back to a single drive, and every mesh is true: teeth sit in gaps and speeds follow
+// tooth counts. Click a gear to shatter it and what it drove winds down. Right click for a new machine.
+
+// ?cinematic: a hands free 30 second shot for video
+const cinematicMode = location.search.includes('cinematic');
+// ?record: the engine only steps when told to, so tools/capture.mjs can record frame exact video
+const recordMode = location.search.includes('record');
+
+let hudVisible = true, slowMo = false, titleStart = -1e9, fpsSmooth = 60, lastFrameTime = 0, freeCam = false;
+// the machine's own clock: everything that should slow down in slow motion reads it instead of the engine's time
+let machineTime = 0;
+
+///////////////////////////////////////////////////////////////////////////////
+// SIM BEGIN - what is true about the machine, plain math only so node can test it
+
+// SIM END
+
+///////////////////////////////////////////////////////////////////////////////
+// the plate stands upright in the XY plane, its front face at z = 0, and the camera looks at it from +Z
+
+const PLATE_SIZE_X = 24, PLATE_SIZE_Y = 13.5, PLATE_THICK = .3;
+const CAM_FOV = .6;
+
+function buildPlate()
+{
+    const plate = new EngineObject3D(vec3(0, 0, -PLATE_THICK/2), buildBox(vec3(PLATE_SIZE_X, PLATE_SIZE_Y, PLATE_THICK)),
+        undefined, rgb(.09,.09,.1));
+    plate.castShadow = false;
+    return plate;
+}
+
+// far enough back that the whole plate fits, whatever shape the window is
+function frameCamera()
+{
+    const camera = render3D.camera, aspect = mainCanvasSize.x/mainCanvasSize.y;
+    const half = Math.tan(CAM_FOV/2), margin = 1.08;
+    const distance = margin*Math.max(PLATE_SIZE_Y/2/half, PLATE_SIZE_X/2/(half*aspect));
+    camera.fov = CAM_FOV;
+    camera.pos = vec3(0, 0, distance);
+    camera.lookAt(vec3());
+}
+
+///////////////////////////////////////////////////////////////////////////////
+function gameInit()
+{
+    new Render3DPlugin;
+    render3D.sunDirection = vec3(-.4, .6, 1);
+    render3D.ambientColor = rgb(.25,.25,.28);
+    buildPlate();
+    if (cinematicMode) hudVisible = false;
+    frameCamera();
+}
+
+function gameUpdate()
+{
+    machineTime += slowMo ? 1/300 : 1/60;
+    frameCamera();
+}
+
+function gameUpdatePost() {}
+function gameRender() {}
+
+function gameRenderPost()
+{
+    const now = performance.now();
+    if (lastFrameTime)
+        fpsSmooth = lerp(fpsSmooth, 1e3/Math.max(now - lastFrameTime, 1), .05);
+    lastFrameTime = now;
+}
+
+///////////////////////////////////////////////////////////////////////////////
+let recordReady = false;
+// tools/capture.mjs prints simTime with each shot
+Object.defineProperty(window, 'simTime', {get: () => machineTime});
+setEngineManualStep(recordMode);
+engineInit(gameInit, gameUpdate, gameUpdatePost, gameRender, gameRenderPost).then(() => recordReady = true);
+</script>
