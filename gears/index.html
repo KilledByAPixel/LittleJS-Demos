@@ -92,6 +92,116 @@ function simRandom(seed)
     };
 }
 
+// The machine stands on an upright plate. Gears lie in layers in front of it, each layer a step nearer the camera,
+// and an axle runs from the plate up through every gear that shares it.
+const LAYER_COUNT = 4, LAYER_GAP = .5, GEAR_THICK = .2;
+const PLATE_W = 24, PLATE_H = 13.5, PLATE_MARGIN = .3;
+const PART_CLEARANCE = .06;        // the least gap between two parts that are not meshing
+const AXLE_R = .07;
+const DRIVE_SPEED = 1.2;           // radians a second, the one speed everything else follows from
+const TOOTH_RATE_MAX = 20;         // teeth a second past a point: faster than this strobes at 60 frames a second
+const RATIO_MIN = .12;             // slower than this share of the drive's speed and a gear looks stuck
+const PART_TARGET = 70;
+const STACK_CHANCE = .38;          // how often a new gear goes on top of an old one instead of beside it
+const LAYER_SHARE = [.36, .28, .21, .15]; // the share of a machine each layer holds, thinning toward the front
+const GROW_PATIENCE = 700;         // failed tries in a row before the plate is called full
+
+function layerZ(layer) { return .15 + layer*LAYER_GAP; }
+
+// Can a gear of this size stand here? It has to clear every part on its own layer but the one it meshes with, every
+// axle passing through its layer, and, if it brings a new axle, every part that axle passes on its way up from the
+// plate. And nothing already built may stand in front of it: parts are only ever covered by later parts, which is
+// what lets each one drop in from the camera's side, in the order they were made, past all that came before.
+function machineFits(machine, x, y, outerR, layer, axleId, meshId)
+{
+    if (Math.abs(x) + outerR > PLATE_W/2 - PLATE_MARGIN || Math.abs(y) + outerR > PLATE_H/2 - PLATE_MARGIN)
+        return false;
+    for (const q of machine.parts)
+    {
+        if (q.axle === axleId) continue;
+        const d = Math.hypot(x - q.x, y - q.y);
+        if (q.layer === layer ? q.id !== meshId && d < outerR + q.outerR + PART_CLEARANCE :
+            q.layer > layer ? d < outerR + q.outerR + PART_CLEARANCE :
+            axleId < 0 && d < q.outerR + AXLE_R + PART_CLEARANCE)
+            return false;
+    }
+    for (const a of machine.axles)
+        if (a.id !== axleId && a.topLayer >= layer && Math.hypot(x - a.x, y - a.y) < outerR + AXLE_R + PART_CLEARANCE)
+            return false;
+    return true;
+}
+
+// Grow a machine from a seed. It starts with the drive and adds one part at a time, each hung off a part already
+// there: meshed beside it on the same layer, or stacked on its axle a layer up, where it turns with it. A gear's
+// speed and phase are settled the moment it is placed, from its parent's, so the tree is the whole mechanism.
+function generateMachine(seed, target = PART_TARGET)
+{
+    const random = simRandom(seed);
+    const between = (a, b) => a + Math.floor(random()*(b - a + 1));
+    const machine = {seed, parts: [], axles: [], belts: [], groups: [{a0: 0, t0: 0, tau: 0}]};
+    const {parts, axles} = machine;
+    const styleFor = teeth =>
+    {
+        const k = random();
+        return teeth < 22 ? 'solid' : k < .45 ? 'spokes' : k < .65 ? 'holes' : k < .82 ? 'crescent' : 'solid';
+    };
+    const add = (teeth, x, y, layer, axle, parent, link, alpha, ratio, phase) =>
+    {
+        if (axle < 0) axle = axles.push({id: axles.length, x, y, topLayer: layer}) - 1;
+        else axles[axle].topLayer = layer;
+        parts.push({id: parts.length, kind: 'gear', layer, x, y, teeth, r: gearPitchR(teeth), outerR: gearOuterR(teeth),
+            style: styleFor(teeth), axle, parent, link, alpha, ratio, phase, group: 0, alive: true});
+    };
+    // the fastest a gear may turn sets the most teeth it may have
+    const teethLimit = ratio => Math.floor(TOOTH_RATE_MAX*2*Math.PI/(Math.abs(ratio)*DRIVE_SPEED));
+
+    add(between(36, 52), (random() - .5)*6, (random() - .5)*3, 0, -1, -1, 'drive', 0, 1, random()*2*Math.PI);
+
+    // One layer at a time, from the plate up. A layer is filled by meshing gears across it, then the next is
+    // started by stacking gears on the axles of the one below and spreads the same way. Building upward is what
+    // keeps every part clear to drop in from the front: nothing is ever placed under something already there.
+    for (let layer = 0; layer < LAYER_COUNT; ++layer)
+    {
+        const quota = Math.round(target*LAYER_SHARE[layer]), below = parts.filter(p => p.layer === layer - 1);
+        const here = parts.filter(p => p.layer === layer);
+        for (let failed = 0; here.length < quota && parts.length < target && failed < GROW_PATIENCE;)
+        {
+            let placed = false;
+            if (below.length && (!here.length || random() < STACK_CHANCE))
+            {
+                // on an axle from the layer below: a pinion over a wheel or a wheel over a pinion, never two of a size
+                const q = below[Math.floor(random()*below.length)];
+                const most = Math.min(TEETH_MAX, teethLimit(q.ratio));
+                const teeth = q.teeth >= 28 ? between(TEETH_MIN, 20) : between(28, Math.max(28, most));
+                if (teeth <= most && axles[q.axle].topLayer === q.layer &&
+                    machineFits(machine, q.x, q.y, gearOuterR(teeth), layer, q.axle, -1))
+                    add(teeth, q.x, q.y, layer, q.axle, q.id, 'axle', 0, q.ratio, random()*2*Math.PI), placed = true;
+            }
+            else if (here.length)
+            {
+                // beside a gear of this layer, leaning toward the newer ones so the layer reaches outward. The tooth
+                // count decides the speed, so only counts that keep it turning visibly are tried
+                const k = random(), q = here[Math.min(here.length - 1, Math.floor(here.length*(1 - k*k*.7)))];
+                const most = Math.min(TEETH_MAX, Math.floor(Math.abs(q.ratio)*q.teeth/RATIO_MIN));
+                const teeth = random() < .35 ? between(TEETH_MIN, 20) : between(20, Math.max(20, most));
+                if (teeth <= most)
+                    for (let tries = 0; tries < 6 && !placed; ++tries)
+                    {
+                        const alpha = random()*2*Math.PI, d = q.r + gearPitchR(teeth);
+                        const x = q.x + d*Math.cos(alpha), y = q.y + d*Math.sin(alpha);
+                        if (!machineFits(machine, x, y, gearOuterR(teeth), layer, -1, q.id)) continue;
+                        add(teeth, x, y, layer, -1, q.id, 'mesh', alpha, -q.ratio*q.teeth/teeth,
+                            meshPhase(q.phase, q.teeth, teeth, alpha));
+                        placed = true;
+                    }
+            }
+            failed = placed ? 0 : failed + 1;
+            if (placed) here.push(parts[parts.length - 1]);
+        }
+    }
+    return machine;
+}
+
 // SIM END
 
 ///////////////////////////////////////////////////////////////////////////////
