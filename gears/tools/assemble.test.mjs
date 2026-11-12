@@ -30,10 +30,11 @@ for (let seed = 1; seed <= 20; ++seed)
     for (const p of m.parts)
     {
         const b = p.bornAt, turnsFrom = b - SEAT_LEAD;
-        // held still while it comes in, then turning as the solver says
-        if (machineAngle(m, p.id, b - DROP_TIME) !== machineAngle(m, p.id, turnsFrom) || machineSpeed(m, p.id, turnsFrom - .01) !== 0)
+        // held still while it comes in, then turning as the solver says; a fork and a balance wheel are different,
+        // moved by their escape wheel all the way down, which keeps the pallets out of its teeth
+        if (p.link !== 'escapement' && (machineAngle(m, p.id, b - DROP_TIME) !== machineAngle(m, p.id, turnsFrom) || machineSpeed(m, p.id, turnsFrom - .01) !== 0))
             fail('a part is still while it drops', seed);
-        if (Math.abs(machineAngle(m, p.id, b + 1) - (p.ratio*1.2*(b + 1) + p.phase)) > 1e-9 || machineSpeed(m, p.id, b) === 0)
+        if (p.link !== 'escapement' && (Math.abs(machineAngle(m, p.id, b + 1) - (p.ratio*1.2*(b + 1) + p.phase)) > 1e-9 || machineSpeed(m, p.id, b) === 0))
             fail('once down it turns as it always would have', seed);
         // where it is on the way down
         if (partDropOffset(m, p.id, b) !== 0 || partDropOffset(m, p.id, b + 5) !== 0) fail('seated from its time on', seed);

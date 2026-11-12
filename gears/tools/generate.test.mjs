@@ -53,6 +53,7 @@ for (let seed = 1; seed <= SEEDS; ++seed)
                 fail('a belt turns its pulleys the same way, in the ratio of their sizes', seed);
             continue;
         }
+        if (p.kind === 'escape' || p.kind === 'fork' || p.kind === 'balance') continue; // escape.test.mjs looks at these
         if (p.kind !== 'gear') { fail('a known kind', seed); continue; }
         if (!(p.teeth >= TEETH_MIN && p.teeth <= TEETH_MAX && p.teeth % 1 === 0)) fail('whole tooth counts in range', seed);
         if (Math.abs(p.r - gearPitchR(p.teeth)) > 1e-12 || Math.abs(p.outerR - gearOuterR(p.teeth)) > 1e-12)
@@ -89,11 +90,13 @@ for (let seed = 1; seed <= SEEDS; ++seed)
     if (accented > parts.length*.3) fail('accents stay under 30% of a machine', seed);
     accentTotal += accented;
 
-    // nothing touches that should not
+    // nothing touches that should not. The three parts of an escapement are one assembly: the fork reaches in among
+    // the escape wheel's teeth and passes under the balance wheel, so they are let off each other's circles
+    const assembly = p => p.kind === 'escape' ? p.id : p.link === 'escapement' ? p.parent : -1 - p.id;
     for (const p of parts)
     for (const q of parts)
     {
-        if (q.id >= p.id) continue;
+        if (q.id >= p.id || assembly(p) === assembly(q)) continue;
         const d = Math.hypot(p.x - q.x, p.y - q.y);
         const meshed = p.link === 'mesh' && p.parent === q.id;
         if (p.layer === q.layer && !meshed && d < p.outerR + q.outerR + PART_CLEARANCE - 1e-9) fail('parts on a layer keep clear', seed);
@@ -102,7 +105,8 @@ for (let seed = 1; seed <= SEEDS; ++seed)
     }
     for (const a of axles)
     for (const p of parts)
-        if (p.axle !== a.id && p.layer <= a.topLayer && Math.hypot(p.x - a.x, p.y - a.y) < p.outerR + AXLE_R + PART_CLEARANCE - 1e-9)
+        if (p.axle !== a.id && p.layer <= a.topLayer && Math.hypot(p.x - a.x, p.y - a.y) < p.outerR + AXLE_R + PART_CLEARANCE - 1e-9 &&
+            assembly(p) !== assembly(parts.find(q => q.axle === a.id && q.layer === a.topLayer)))
             fail('axles pass clear of every gear on their way up', seed);
     for (const a of axles)
         if (a.topLayer !== Math.max(...parts.filter(p => p.axle === a.id).map(p => p.layer))) fail('an axle ends at its top gear', seed);

@@ -108,7 +108,7 @@ const LAYER_SHARE = [.36, .28, .21, .15]; // the share of a machine each layer h
 const LAYER_TEETH_MAX = [72, 60, 48, 36];
 const GROW_PATIENCE = 700;         // failed tries in a row before the plate is called full
 const BELT_CHANCE = .1, BELT_MAX = 2; // how often a belt is tried, and the most a machine has
-const PULLEY_RATIO_MAX = 8;        // a pulley turning faster than this many times the drive is a blur
+const PULLEY_RATIO_MAX = 4;        // a pulley turning faster than this could not carry a wheel of any size
 
 function layerZ(layer) { return .15 + layer*LAYER_GAP; }
 
@@ -124,6 +124,8 @@ function machineFits(machine, x, y, outerR, layer, axleId, meshId)
     {
         if (q.axle === axleId) continue;
         const d = Math.hypot(x - q.x, y - q.y);
+        // nothing is built in front of an escapement: it is there to be seen
+        if (q.layer < layer && q.kind !== 'gear' && q.kind !== 'pulley' && d < outerR + q.outerR) return false;
         if (q.layer === layer ? q.id !== meshId && d < outerR + q.outerR + PART_CLEARANCE :
             q.layer > layer ? d < outerR + q.outerR + PART_CLEARANCE :
             axleId < 0 && d < q.outerR + AXLE_R + PART_CLEARANCE)
@@ -232,12 +234,43 @@ function generateMachine(seed, target = PART_TARGET)
             const alpha = random()*2*Math.PI, d = 2.2 + 3.8*random(), x = q.x + d*Math.cos(alpha), y = q.y + d*Math.sin(alpha);
             const reach = Math.max(outer1, outer2);
             if (Math.abs(ratio) < RATIO_MIN || Math.abs(ratio) > PULLEY_RATIO_MAX || d < outer1 + outer2 + .4 ||
-                !machineFits(machine, x, y, outer2, layer, -1, -1) || !beltClear(machine, q.x, q.y, x, y, reach, layer, q.axle))
+                !machineFits(machine, x, y, outer2, layer, -1, -1) || !beltClear(machine, q.x, q.y, x, y, reach, layer, q.axle) ||
+                !machineFits(machine, x, y, gearOuterR(22), layer + 1, -2, -1)) // and room over it for a wheel to turn
                 continue;
             const driver = addPulley(r1, q.x, q.y, layer, q.axle, q.id, 'axle', 0, q.ratio);
             const driven = addPulley(r2, x, y, layer, -1, driver.id, 'belt', alpha, ratio);
             machine.belts.push({from: driver.id, to: driven.id, layer, x1: q.x, y1: q.y, x2: x, y2: y, reach});
             return driven;
+        }
+    };
+
+    // The escapement: an escape wheel on the axle of a slow, small gear of the layer below, with its fork and
+    // balance wheel set out in a line from it, wherever all three fit. The slowest gears are tried first.
+    const escapement = (below, layer) =>
+    {
+        const slow = below.filter(q => q.kind === 'gear' && Math.abs(q.ratio) <= ESCAPE_RATIO_MAX &&
+            q.outerR < FORK_DIST - AXLE_R - PART_CLEARANCE - .02 && axles[q.axle].topLayer === q.layer)
+            .sort((a, b) => Math.abs(a.ratio) - Math.abs(b.ratio));
+        for (const q of slow)
+        {
+            if (!machineFits(machine, q.x, q.y, ESCAPE_TIP, layer, q.axle, -1)) continue;
+            for (let tries = 0; tries < 60; ++tries)
+            {
+                const a = random()*2*Math.PI, ux = Math.cos(a), uy = Math.sin(a);
+                const fx = q.x + FORK_DIST*ux, fy = q.y + FORK_DIST*uy, bx = fx + BALANCE_DIST*ux, by = fy + BALANCE_DIST*uy;
+                if (!machineFits(machine, fx, fy, FORK_REACH, layer, -1, -1) || !machineFits(machine, bx, by, BALANCE_R, layer, -1, -1))
+                    continue;
+                const shared = {teeth: 0, style: 'solid', accent: 'none', tone: 0, alpha: a, ratio: q.ratio};
+                const wheel = place({...shared, kind: 'escape', teeth: ESCAPE_TEETH, r: ESCAPE_ROOT, outerR: ESCAPE_TIP,
+                    parent: q.id, link: 'axle', phase: random()*2*Math.PI}, q.x, q.y, layer, q.axle);
+                // the fork lies along the line from the wheel when level, and its short axle stops under the balance
+                const fork = place({...shared, kind: 'fork', r: FORK_REACH, outerR: FORK_REACH, parent: wheel.id,
+                    link: 'escapement', phase: a}, fx, fy, layer, -1);
+                axles[fork.axle].capZ = FORK_THICK + .02;
+                place({...shared, kind: 'balance', r: BALANCE_R, outerR: BALANCE_R, parent: wheel.id,
+                    link: 'escapement', phase: random()*2*Math.PI}, bx, by, layer, -1);
+                return true;
+            }
         }
     };
 
@@ -248,7 +281,9 @@ function generateMachine(seed, target = PART_TARGET)
     // keeps every part clear to drop in from the front: nothing is ever placed under something already there.
     for (let layer = 0; layer < LAYER_COUNT; ++layer)
     {
-        const quota = Math.round(target*LAYER_SHARE[layer]), below = parts.filter(p => p.layer === layer - 1);
+        const quota = Math.round(target*LAYER_SHARE[layer]);
+        // what a part of this layer can stand on: the gears and pulleys of the layer below
+        const below = parts.filter(p => p.layer === layer - 1 && (p.kind === 'gear' || p.kind === 'pulley'));
         const here = parts.filter(p => p.layer === layer); // the gears of this layer, which others can mesh with
         let count = here.length;
         // first, a wheel for every belt of the layer below to turn
@@ -258,6 +293,8 @@ function generateMachine(seed, target = PART_TARGET)
                 const wheel = stack(q, layer);
                 if (wheel) { here.push(wheel), ++count; break; }
             }
+        // then the escapement, while its layer is still nearly empty and there is room for it
+        if (layer && !parts.some(p => p.kind === 'escape') && parts.length < target - 3 && escapement(below, layer)) count += 3;
         for (let failed = 0; count < quota && parts.length < target && failed < GROW_PATIENCE;)
         {
             let placed;
@@ -347,11 +384,16 @@ function groupSpeed(machine, group, t)
 function machineAngle(machine, id, t)
 {
     const p = machine.parts[id], from = p.bornAt - SEAT_LEAD;
+    // a fork or a balance wheel is moved by its escape wheel, whatever that is doing
+    if (p.link === 'escapement')
+        return p.phase + (p.kind === 'fork' ? forkAngle : balanceAngle)(machineAngle(machine, p.parent, t));
     return p.ratio*groupAngle(machine, p.group, t < from ? from : t) + p.phase;
 }
 function machineSpeed(machine, id, t)
 {
     const p = machine.parts[id];
+    if (p.link === 'escapement') // no tidy formula for these: the slope of the angle, measured
+        return (machineAngle(machine, id, t + 1e-5) - machineAngle(machine, id, t - 1e-5))/2e-5;
     return t < p.bornAt - SEAT_LEAD ? 0 : p.ratio*groupSpeed(machine, p.group, t);
 }
 
@@ -411,9 +453,9 @@ function gearToothAngles(teeth)
 //   spokes: straight arms of even width from a hub to a rim
 //   holes: a ring of round holes
 //   crescent: three curved slots, fat at one end and thin at the other, that show which way it turns
-function gearWindows(teeth, style)
+function gearWindows(teeth, style, root = gearRootR(teeth))
 {
-    const root = gearRootR(teeth), hub = Math.max(AXLE_R + .09, root*.2), rim = root - Math.max(.1, root*.1);
+    const hub = Math.max(AXLE_R + .09, root*.2), rim = root - Math.max(.1, root*.1);
     const mid = (hub + rim)/2, depth = rim - hub, angles = [];
     const nearest = (a, step) => a - Math.round(a/step)*step; // signed angle to the nearest multiple of step
     if (style === 'spokes' && depth > .2)
@@ -679,7 +721,7 @@ function shatterPlan(machine, id, seed, angle = 0)
     for (let k = 0; k < 6; ++k) sum += widths[k] = .6 + random();
     for (const q of machine.parts)
         if (q.alive && q.axle === p.axle && q.layer > p.layer) rMin = Math.max(rMin, q.outerR + .03);
-    const root = p.kind === 'pulley' ? p.r : gearRootR(p.teeth), room = rMin < root - .12, inside = Math.max(rMin, AXLE_R*1.5);
+    const root = p.kind === 'gear' ? gearRootR(p.teeth) : p.kind === 'fork' || p.kind === 'balance' ? 0 : p.r, room = rMin < root - .12, inside = Math.max(rMin, AXLE_R*1.5);
     for (let k = 0, a0 = random()*2*Math.PI; k < 6; ++k)
     {
         const a1 = a0 + widths[k]/sum*2*Math.PI, mid = (a0 + a1)/2 + angle;
@@ -722,6 +764,117 @@ function partDropOffset(machine, id, t)
     if (!(t < born)) return 0;
     const u = (born - t)/DROP_TIME;
     return u > 1 ? Infinity : DROP_HEIGHT*u*(.4 + .6*u);
+}
+
+// THE ESCAPEMENT, the machine's heartbeat. An escape wheel with thin hooked teeth rides the axle of a train gear
+// and turns smoothly with it. A pallet fork pivots beside it and rocks once for every tooth that passes, each of
+// its two pallets dipping into a gap in turn, and beyond the fork a balance wheel swings in time, its hairspring
+// tightening and loosening. In a real watch the fork stops the wheel dead at each tick; here the wheel never stops,
+// so its mesh with the train stays true, and the fork and balance are simply moved as functions of the wheel's
+// angle. The fork's shape and timing were searched for so that no pallet ever enters a tooth.
+const ESCAPE_TEETH = 15, ESCAPE_TIP = .9, ESCAPE_ROOT = .63;
+const ESCAPE_HOOK = 6;             // how thin the teeth are: the outline rises as this power across a pitch
+const FORK_SWING = .18, BALANCE_SWING = 1.6;
+const FORK_DIST = 1.5;             // from the escape wheel's centre to the fork's pivot
+const FORK_ARM = .75, FORK_SPREAD = .5, FORK_HALF = .03; // each arm's length, its angle off the fork's line, half its width
+const FORK_TAIL = .9;              // the fork's other end, reaching toward the balance
+const FORK_REACH = .82;            // the room the fork's arms need round its pivot
+const FORK_THICK = .08;            // the escape wheel and the fork are thin, and lie under the balance wheel's rim
+const BALANCE_DIST = 1.2;          // from the fork's pivot on to the balance wheel's centre
+const BALANCE_R = 1.1, BALANCE_LIFT = .115, BALANCE_THICK = .075;
+const ESCAPE_RATIO_MAX = 2.2;      // a wheel turning faster than this ticks too fast to read
+
+function escapeProfileRadius(a)
+{
+    const pitch = 2*Math.PI/ESCAPE_TEETH, f = ((a/pitch) % 1 + 1) % 1;
+    return ESCAPE_ROOT + (ESCAPE_TIP - ESCAPE_ROOT)*f**ESCAPE_HOOK;
+}
+// the fork snaps from one side to the other and dwells there; the balance swings through its middle as it snaps
+function forkAngle(escapeAngle)
+{
+    return FORK_SWING*Math.tanh(3*Math.sin(ESCAPE_TEETH*escapeAngle))/Math.tanh(3);
+}
+function balanceAngle(escapeAngle) { return BALANCE_SWING*Math.sin(ESCAPE_TEETH*escapeAngle); }
+
+// Points all over both arms of the fork, for a fork angle, in the escape wheel's frame: the wheel at the origin and
+// the fork's pivot FORK_DIST along +X. Each is [x, y, which arm]. The test holds every one of them outside the teeth.
+function forkPalletPoints(angle)
+{
+    const points = [];
+    for (let side = 0; side < 2; ++side)
+    {
+        const direction = Math.PI + (side ? FORK_SPREAD : -FORK_SPREAD) + angle, c = Math.cos(direction), s = Math.sin(direction);
+        for (let along = FORK_ARM; along > .1; along -= .05)
+        for (let across = -FORK_HALF; across <= FORK_HALF + 1e-9; across += FORK_HALF)
+            points.push([FORK_DIST + along*c - across*s, along*s + across*c, side]);
+    }
+    return points;
+}
+
+function escapeMeshData(a0 = 0, a1 = 2*Math.PI, rMin = 0)
+{
+    const pitch = 2*Math.PI/ESCAPE_TEETH, angles = [], hub = .2, rim = ESCAPE_ROOT - .09;
+    // each tooth: along its slow rise, more closely toward the point, then the drop back down its face
+    for (let k = 0; k < ESCAPE_TEETH; ++k)
+        for (const f of [0, .3, .5, .65, .76, .85, .92, .97, .99999])
+            angles.push((k + f)*pitch);
+    const windows = gearWindows(ESCAPE_TEETH, 'spokes', rim + .1);
+    for (const a of windows.angles) angles.push(a);
+    return ringMeshData(sectorSamples(angles, a0, a1),
+        a => [AXLE_R, hub - .04, windows.inner(a), windows.outer(a), rim + .03, escapeProfileRadius(a)],
+        [FORK_THICK + .03, FORK_THICK*.65, FORK_THICK*.65, FORK_THICK], .5/ESCAPE_TIP, a0, a1, rMin);
+}
+
+// the balance wheel: a heavy rim on thin spokes, with small timing screws standing out round it
+function balanceMeshData()
+{
+    const angles = [], screws = 12, step = 2*Math.PI/screws, inset = .04, half = .045;
+    for (let k = 0; k < 96; ++k) angles.push(k*2*Math.PI/96);
+    for (let k = 0; k < screws; ++k)
+        for (const edge of [-half, -half + 1e-5, half - 1e-5, half]) angles.push(k*step + edge);
+    const windows = gearWindows(ESCAPE_TEETH, 'spokes', BALANCE_R - inset);
+    for (const a of windows.angles) angles.push(a);
+    const outline = a => Math.abs(a - Math.round(a/step)*step) < half - 5e-6 ? BALANCE_R : BALANCE_R - inset;
+    return ringMeshData(sectorSamples(angles, 0, 2*Math.PI),
+        a => [AXLE_R, windows.hub - .05, windows.inner(a), windows.outer(a), windows.rim + .02, outline(a)],
+        [BALANCE_THICK + .03, BALANCE_THICK*.6, BALANCE_THICK*.6, BALANCE_THICK], .5/BALANCE_R, 0, 2*Math.PI, 0);
+}
+
+// The fork, in its own frame: pivot at the origin, +X toward the balance. It is built of plain blocks: a round hub,
+// the two arms that carry the pallets, and a tail with a cross piece on its end. Each block is a closed solid.
+function forkMeshData()
+{
+    const positions = [], normals = [], uvs = [], indices = [], z0 = 0, z1 = FORK_THICK;
+    const face = (corners, nx, ny, nz) => // a flat polygon as a fan of triangles
+    {
+        const base = positions.length/3;
+        for (const [x, y, z] of corners)
+            positions.push(x, y, z), normals.push(nx, ny, nz), uvs.push(x/3 + .5, y/3 + .5);
+        for (let k = 1; k + 1 < corners.length; ++k) indices.push(base, base + k, base + k + 1);
+    };
+    const block = outline => // a counter clockwise outline of [x, y] pulled up from the back to the front
+    {
+        face(outline.map(([x, y]) => [x, y, z1]), 0, 0, 1);
+        face(outline.map(([x, y]) => [x, y, z0]).reverse(), 0, 0, -1);
+        for (let k = 0; k < outline.length; ++k)
+        {
+            const [ax, ay] = outline[k], [bx, by] = outline[(k + 1) % outline.length], length = Math.hypot(bx - ax, by - ay);
+            face([[ax, ay, z0], [bx, by, z0], [bx, by, z1], [ax, ay, z1]], (by - ay)/length, (ax - bx)/length, 0);
+        }
+    };
+    const bar = (x1, y1, x2, y2, half) => // a straight bar between two points
+    {
+        const length = Math.hypot(x2 - x1, y2 - y1), px = -(y2 - y1)/length*half, py = (x2 - x1)/length*half;
+        block([[x1 - px, y1 - py], [x2 - px, y2 - py], [x2 + px, y2 + py], [x1 + px, y1 + py]]);
+    };
+    const hub = [];
+    for (let k = 0; k < 20; ++k) hub.push([.13*Math.cos(k*Math.PI/10), .13*Math.sin(k*Math.PI/10)]);
+    block(hub);
+    for (const side of [-1, 1])
+        bar(0, 0, FORK_ARM*Math.cos(Math.PI + side*FORK_SPREAD), FORK_ARM*Math.sin(Math.PI + side*FORK_SPREAD), FORK_HALF);
+    bar(0, 0, FORK_TAIL, 0, FORK_HALF);
+    bar(FORK_TAIL - .03, -.11, FORK_TAIL - .03, .11, .03);
+    return {positions, normals, uvs, indices};
 }
 
 // SIM END
@@ -805,11 +958,12 @@ function buildBrushedMap()
 // a part's shape as the sim's triangles, whole or a sector of it: a gear's or a pulley's
 function partMeshData(p, a0, a1, rMin)
 {
-    return p.kind === 'pulley' ? pulleyMeshData(p.r, a0, a1, rMin) : gearMeshData(p.teeth, p.style, a0, a1, rMin);
+    return p.kind === 'pulley' ? pulleyMeshData(p.r, a0, a1, rMin) : p.kind === 'escape' ? escapeMeshData(a0, a1, rMin) :
+        p.kind === 'fork' ? forkMeshData() : p.kind === 'balance' ? balanceMeshData() : gearMeshData(p.teeth, p.style, a0, a1, rMin);
 }
 
 // gears of one tooth count and style share a mesh; a pulley's is its own, by its size
-function partKey(p) { return p.kind === 'pulley' ? 'pulley' + p.r : p.teeth + p.style; }
+function partKey(p) { return p.kind === 'pulley' ? 'pulley' + p.r : p.kind === 'gear' ? p.teeth + p.style : p.kind; }
 function partMesh(p)
 {
     const key = partKey(p);
@@ -831,6 +985,10 @@ function setMetal(object, metal)
 // which metal a part is cut from: settled by the seed and the part, so a machine always looks the same
 function partMetal(machine, id)
 {
+    // an escapement is always the same: a steel wheel and fork, a brass balance
+    const kind = machine.parts[id].kind;
+    if (kind === 'escape' || kind === 'fork') return METALS[1];
+    if (kind === 'balance') return METALS[0];
     let k = simRandom(machine.seed*7919 + id*104729)();
     for (const metal of METALS)
         if ((k -= metal.share) < 0) return metal;
@@ -972,11 +1130,47 @@ function addAccent(object, p)
     addInlay(object, inlayMeshCache.get(key), p.tone);
 }
 
-const axleMeshCache = [];
-function axleMesh(topLayer)
+// how far an axle stands out from the plate: past its top gear, or only to the height it was told to stop at
+function axleHeight(a) { return layerZ(a.topLayer) + (a.capZ || GEAR_THICK + AXLE_CAP); }
+const axleMeshCache = new Map;
+function axleMesh(height)
 {
-    const height = layerZ(topLayer) + GEAR_THICK + AXLE_CAP;
-    return axleMeshCache[topLayer] ||= buildCylinder(AXLE_R*2*.94, height, 12, true);
+    axleMeshCache.has(height) || axleMeshCache.set(height, buildCylinder(AXLE_R*2*.94, height, 12, true));
+    return axleMeshCache.get(height);
+}
+
+// the height a part's back face stands at: its layer's, but a balance wheel rides higher, over its fork
+function partZ(p) { return layerZ(p.layer) + (p.kind === 'balance' ? BALANCE_LIFT : 0); }
+
+// The escapement's own trimmings. A fork carries a ruby pallet at the end of each arm, set inside the arm's width so
+// it reaches no further than the arm does. A balance wheel has its hairspring, a fine blued spiral lying just over
+// it, which is not fixed to it: it turns half as far as the wheel and draws in and lets out as the wheel swings.
+let springMesh, palletMesh;
+function addEscapementTrim(o, p)
+{
+    if (p.kind === 'fork')
+        for (const side of [-1, 1])
+        {
+            const direction = PI + side*FORK_SPREAD, reach = FORK_ARM - .055;
+            const pallet = o.addChild(new EngineObject3D(vec3(reach*Math.cos(direction), reach*Math.sin(direction), FORK_THICK/2), palletMesh));
+            pallet.rotation3D = vec3(0, 0, direction);
+            setJewel(pallet);
+        }
+    if (p.kind === 'balance')
+    {
+        o.spring = new EngineObject3D(vec3(p.x, p.y, 0), springMesh, undefined, rgb(.2, .32, .75));
+        o.spring.emissive = .35;
+        o.spring.castShadow = false;
+    }
+}
+
+function buildEscapementMeshes()
+{
+    const points = [];
+    for (let a = 0; a <= 5.5*2*PI; a += .12)
+        points.push(vec3((.17 + .48*a/(5.5*2*PI))*Math.cos(a), (.17 + .48*a/(5.5*2*PI))*Math.sin(a), 0));
+    springMesh = buildRibbon(points, .016, WHITE, false, vec3(0, 0, 1));
+    palletMesh = buildBox(vec3(.09, FORK_HALF*2 - .012, FORK_THICK + .012));
 }
 
 // A part's object, and its axle's with the first part to stand on it, are made when the part is about to come into
@@ -984,13 +1178,14 @@ function axleMesh(topLayer)
 function ensurePartObject(machine, p)
 {
     if (partObjects[p.id]) return partObjects[p.id];
-    const o = partObjects[p.id] = new EngineObject3D(vec3(p.x, p.y, layerZ(p.layer)), partMesh(p));
+    const o = partObjects[p.id] = new EngineObject3D(vec3(p.x, p.y, partZ(p)), partMesh(p));
     setMetal(o, partMetal(machine, p.id));
     addAccent(o, p);
+    addEscapementTrim(o, p);
     if (!axleObjects[p.axle])
     {
-        const a = machine.axles[p.axle], height = layerZ(a.topLayer) + GEAR_THICK + AXLE_CAP;
-        const axle = axleObjects[a.id] = new EngineObject3D(vec3(a.x, a.y, height/2), axleMesh(a.topLayer));
+        const a = machine.axles[p.axle], height = axleHeight(a);
+        const axle = axleObjects[a.id] = new EngineObject3D(vec3(a.x, a.y, height/2), axleMesh(height));
         axle.rotation3D = vec3(PI/2, 0, 0); // the builder's cylinder stands on Y, an axle stands on Z
         axle.rideWith = p.id;               // it comes in with this part
         axle.restZ = height/2;
@@ -1010,7 +1205,7 @@ function buildMachineObjects(machine)
 
 function clearMachineObjects()
 {
-    for (const o of partObjects) o && o.destroy();
+    for (const o of partObjects) o && (o.spring && o.spring.destroy(), o.destroy());
     for (const o of axleObjects) o && o.destroy();
     for (const belt of beltObjects) belt && (belt.band.destroy(), belt.mesh.dispose());
     partObjects.length = axleObjects.length = beltObjects.length = 0;
@@ -1026,12 +1221,21 @@ function updateMachineObjects(t)
         const offset = partDropOffset(machine, p.id, t);
         if (offset === Infinity) continue;
         const o = ensurePartObject(machine, p);
-        o.pos3D = vec3(p.x, p.y, layerZ(p.layer) + offset);
-        o.rotation3D = vec3(0, 0, machineAngle(machine, p.id, t));
+        const angle = machineAngle(machine, p.id, t);
+        o.pos3D = vec3(p.x, p.y, partZ(p) + offset);
+        o.rotation3D = vec3(0, 0, angle);
         if (offset || o.scale3D.x !== 1)
         {
             const k = clamp((1 - (p.bornAt - t)/DROP_TIME)*2.5, 0, 1);
             o.scale3D = vec3(offset ? k*k*(3 - 2*k) : 1);
+        }
+        if (o.spring)
+        {
+            // the hairspring: wound tighter as the wheel swings one way, let out as it swings back
+            const swing = (angle - p.phase)/BALANCE_SWING, size = o.scale3D.x*(1 - .1*swing);
+            o.spring.pos3D = vec3(p.x, p.y, partZ(p) + offset + BALANCE_THICK + .04);
+            o.spring.rotation3D = vec3(0, 0, p.phase + (angle - p.phase)*.5);
+            o.spring.scale3D = vec3(size, size, 1);
         }
     }
     for (const axle of axleObjects)
@@ -1079,6 +1283,7 @@ function rerollMachine(seed)
         for (const p of machine.parts)
         {
             if (lowest[p.axle] === undefined) lowest[p.axle] = p.id;
+            partObjects[p.id] && leave(partObjects[p.id].spring, p.id + .5); // a hairspring lifts off ahead of its wheel
             leave(partObjects[p.id], p.id);
         }
         for (const a of machine.axles) leave(axleObjects[a.id], lowest[a.id]);
@@ -1207,7 +1412,8 @@ let dustMesh, shatterLight, shatterLightAge = 9;
 function shatterPart(id)
 {
     const p = machine.parts[id];
-    if (!p || !p.alive || !partObjects[id]) return;
+    // a fork and a balance wheel are too fine to break: a click on them does nothing
+    if (!p || !p.alive || !partObjects[id] || p.link === 'escapement') return;
     const angle = machineAngle(machine, id, machineTime), metal = partMetal(machine, id);
     const plan = shatterPlan(machine, id, machine.seed, angle), random = simRandom(machine.seed*13 + id);
     machineBreak(machine, id, machineTime);
@@ -1404,6 +1610,7 @@ function gameInit()
     new Render3DPlugin;
     buildLights();
     buildAccents();
+    buildEscapementMeshes();
     buildPlate();
     // ?seed=7 asks for one machine by number
     const asked = +new URLSearchParams(location.search).get('seed');
