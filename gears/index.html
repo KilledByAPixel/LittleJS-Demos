@@ -107,6 +107,8 @@ const LAYER_SHARE = [.36, .28, .21, .15]; // the share of a machine each layer h
 // the most teeth a wheel may have on each layer: the front layers stay small and open so the ones under them show
 const LAYER_TEETH_MAX = [72, 60, 48, 36];
 const GROW_PATIENCE = 700;         // failed tries in a row before the plate is called full
+const BELT_CHANCE = .1, BELT_MAX = 2; // how often a belt is tried, and the most a machine has
+const PULLEY_RATIO_MAX = 8;        // a pulley turning faster than this many times the drive is a blur
 
 function layerZ(layer) { return .15 + layer*LAYER_GAP; }
 
@@ -130,12 +132,49 @@ function machineFits(machine, x, y, outerR, layer, axleId, meshId)
     for (const a of machine.axles)
         if (a.id !== axleId && a.topLayer >= layer && Math.hypot(x - a.x, y - a.y) < outerR + AXLE_R + PART_CLEARANCE)
             return false;
+    // a belt's band fills the space between its pulleys: nothing on its layer may reach into it, nothing may go under
+    // it once it is on, and no new axle may come up through it
+    for (const b of machine.belts)
+    {
+        const d = segmentDistance(x, y, b.x1, b.y1, b.x2, b.y2);
+        if (b.layer === layer ? d < outerR + b.reach + PART_CLEARANCE : b.layer > layer ? d < outerR + b.reach :
+            axleId < 0 && d < AXLE_R + b.reach + PART_CLEARANCE)
+            return false;
+    }
+    return true;
+}
+
+// how far a point is from the straight line between two others
+function segmentDistance(x, y, x1, y1, x2, y2)
+{
+    const dx = x2 - x1, dy = y2 - y1, t = Math.min(Math.max(((x - x1)*dx + (y - y1)*dy)/(dx*dx + dy*dy), 0), 1);
+    return Math.hypot(x - x1 - dx*t, y - y1 - dy*t);
+}
+
+// Is the way clear for a band between two pulleys? Its region is taken as everything within reach of the line
+// between their centres, reach being the bigger pulley's radius, which is more room than the band really fills.
+function beltClear(machine, x1, y1, x2, y2, reach, layer, driverAxle)
+{
+    for (const q of machine.parts)
+    {
+        const d = segmentDistance(q.x, q.y, x1, y1, x2, y2);
+        if (q.layer === layer ? d < q.outerR + reach + PART_CLEARANCE : q.layer > layer && d < q.outerR + reach)
+            return false;
+    }
+    for (const a of machine.axles)
+        if (a.id !== driverAxle && a.topLayer >= layer && segmentDistance(a.x, a.y, x1, y1, x2, y2) < AXLE_R + reach + PART_CLEARANCE)
+            return false;
+    for (const b of machine.belts) // and two bands on one layer never cross: keep their lines well apart
+        if (b.layer === layer && Math.min(segmentDistance(x1, y1, b.x1, b.y1, b.x2, b.y2), segmentDistance(x2, y2, b.x1, b.y1, b.x2, b.y2),
+            segmentDistance(b.x1, b.y1, x1, y1, x2, y2), segmentDistance(b.x2, b.y2, x1, y1, x2, y2)) < reach + b.reach + PART_CLEARANCE)
+            return false;
     return true;
 }
 
 // Grow a machine from a seed. It starts with the drive and adds one part at a time, each hung off a part already
-// there: meshed beside it on the same layer, or stacked on its axle a layer up, where it turns with it. A gear's
-// speed and phase are settled the moment it is placed, from its parent's, so the tree is the whole mechanism.
+// there: meshed beside it on the same layer, or stacked on its axle a layer up, where it turns with it. Now and
+// then a belt carries the drive across a gap to a pulley standing on its own. A part's speed and phase are settled
+// the moment it is placed, from its parent's, so the tree is the whole mechanism.
 function generateMachine(seed, target = PART_TARGET)
 {
     const random = simRandom(seed);
@@ -154,15 +193,53 @@ function generateMachine(seed, target = PART_TARGET)
         const k = random(), tone = Math.floor(random()*3);
         return teeth < 28 || k > .3 ? {accent: 'none', tone: 0} : k < .13 ? {accent: 'enamel', tone} : {accent: 'engraved', tone: 0};
     };
-    const add = (teeth, x, y, layer, axle, parent, link, alpha, ratio, phase) =>
+    const place = (part, x, y, layer, axle) =>
     {
         if (axle < 0) axle = axles.push({id: axles.length, x, y, topLayer: layer}) - 1;
         else axles[axle].topLayer = layer;
-        parts.push({id: parts.length, kind: 'gear', layer, x, y, teeth, r: gearPitchR(teeth), outerR: gearOuterR(teeth),
-            style: styleFor(teeth, layer), ...accentFor(teeth), axle, parent, link, alpha, ratio, phase, group: 0, alive: true});
+        parts.push({id: parts.length, ...part, layer, x, y, axle, group: 0, alive: true});
+        return parts[parts.length - 1];
     };
+    const add = (teeth, x, y, layer, axle, parent, link, alpha, ratio, phase) => place({kind: 'gear', teeth,
+        r: gearPitchR(teeth), outerR: gearOuterR(teeth), style: styleFor(teeth, layer), ...accentFor(teeth),
+        parent, link, alpha, ratio, phase}, x, y, layer, axle);
+    const addPulley = (r, x, y, layer, axle, parent, link, alpha, ratio) => place({kind: 'pulley', teeth: 0, r,
+        outerR: r + PULLEY_LIP, style: 'solid', accent: 'none', tone: 0, parent, link, alpha, ratio,
+        phase: random()*2*Math.PI}, x, y, layer, axle);
     // the fastest a gear may turn sets the most teeth it may have
     const teethLimit = ratio => Math.floor(TOOTH_RATE_MAX*2*Math.PI/(Math.abs(ratio)*DRIVE_SPEED));
+
+    // A gear on the axle of a part from the layer below: a pinion over a wheel or a wheel over a pinion, never two
+    // of a size. Over a pulley it is a wheel, so the belt has something to turn.
+    const stack = (q, layer) =>
+    {
+        const most = Math.min(LAYER_TEETH_MAX[layer], teethLimit(q.ratio));
+        const teeth = q.teeth >= 28 ? between(TEETH_MIN, 20) : between(q.teeth ? 28 : 20, Math.max(28, most));
+        return teeth <= most && axles[q.axle].topLayer === q.layer &&
+            machineFits(machine, q.x, q.y, gearOuterR(teeth), layer, q.axle, -1) &&
+            add(teeth, q.x, q.y, layer, q.axle, q.id, 'axle', 0, q.ratio, random()*2*Math.PI);
+    };
+    // A belt: a pulley on the axle of a gear from the layer below takes the drive off it, and a band carries it to a
+    // second pulley some way off, which turns the same way, faster or slower by their sizes. Both go in together
+    // or not at all.
+    const belt = (q, layer) =>
+    {
+        const r1 = .3 + .5*random(), outer1 = r1 + PULLEY_LIP;
+        if (axles[q.axle].topLayer !== q.layer || !machineFits(machine, q.x, q.y, outer1, layer, q.axle, -1)) return;
+        for (let tries = 0; tries < 12; ++tries)
+        {
+            const r2 = .3 + .8*random(), outer2 = r2 + PULLEY_LIP, ratio = q.ratio*r1/r2;
+            const alpha = random()*2*Math.PI, d = 2.2 + 3.8*random(), x = q.x + d*Math.cos(alpha), y = q.y + d*Math.sin(alpha);
+            const reach = Math.max(outer1, outer2);
+            if (Math.abs(ratio) < RATIO_MIN || Math.abs(ratio) > PULLEY_RATIO_MAX || d < outer1 + outer2 + .4 ||
+                !machineFits(machine, x, y, outer2, layer, -1, -1) || !beltClear(machine, q.x, q.y, x, y, reach, layer, q.axle))
+                continue;
+            const driver = addPulley(r1, q.x, q.y, layer, q.axle, q.id, 'axle', 0, q.ratio);
+            const driven = addPulley(r2, x, y, layer, -1, driver.id, 'belt', alpha, ratio);
+            machine.belts.push({from: driver.id, to: driven.id, layer, x1: q.x, y1: q.y, x2: x, y2: y, reach});
+            return driven;
+        }
+    };
 
     add(between(36, 52), (random() - .5)*6, (random() - .5)*3, 0, -1, -1, 'drive', 0, 1, random()*2*Math.PI);
 
@@ -172,20 +249,24 @@ function generateMachine(seed, target = PART_TARGET)
     for (let layer = 0; layer < LAYER_COUNT; ++layer)
     {
         const quota = Math.round(target*LAYER_SHARE[layer]), below = parts.filter(p => p.layer === layer - 1);
-        const here = parts.filter(p => p.layer === layer);
-        for (let failed = 0; here.length < quota && parts.length < target && failed < GROW_PATIENCE;)
-        {
-            let placed = false;
-            if (below.length && (!here.length || random() < STACK_CHANCE))
+        const here = parts.filter(p => p.layer === layer); // the gears of this layer, which others can mesh with
+        let count = here.length;
+        // first, a wheel for every belt of the layer below to turn
+        for (const q of below)
+            for (let tries = 0; q.link === 'belt' && tries < 30 && parts.length < target; ++tries)
             {
-                // on an axle from the layer below: a pinion over a wheel or a wheel over a pinion, never two of a size
-                const q = below[Math.floor(random()*below.length)];
-                const most = Math.min(LAYER_TEETH_MAX[layer], teethLimit(q.ratio));
-                const teeth = q.teeth >= 28 ? between(TEETH_MIN, 20) : between(28, Math.max(28, most));
-                if (teeth <= most && axles[q.axle].topLayer === q.layer &&
-                    machineFits(machine, q.x, q.y, gearOuterR(teeth), layer, q.axle, -1))
-                    add(teeth, q.x, q.y, layer, q.axle, q.id, 'axle', 0, q.ratio, random()*2*Math.PI), placed = true;
+                const wheel = stack(q, layer);
+                if (wheel) { here.push(wheel), ++count; break; }
             }
+        for (let failed = 0; count < quota && parts.length < target && failed < GROW_PATIENCE;)
+        {
+            let placed;
+            const q = below.length && below[Math.floor(random()*below.length)];
+            if (q && q.kind === 'gear' && layer < LAYER_COUNT - 1 && machine.belts.length < BELT_MAX &&
+                parts.length < target - 1 && random() < BELT_CHANCE)
+                belt(q, layer) && (count += 2, failed = 0);
+            else if (q && (!here.length || random() < STACK_CHANCE))
+                placed = stack(q, layer);
             else if (here.length)
             {
                 // beside a gear of this layer, leaning toward the newer ones so the layer reaches outward. The tooth
@@ -199,16 +280,50 @@ function generateMachine(seed, target = PART_TARGET)
                         const alpha = random()*2*Math.PI, d = q.r + gearPitchR(teeth);
                         const x = q.x + d*Math.cos(alpha), y = q.y + d*Math.sin(alpha);
                         if (!machineFits(machine, x, y, gearOuterR(teeth), layer, -1, q.id)) continue;
-                        add(teeth, x, y, layer, -1, q.id, 'mesh', alpha, -q.ratio*q.teeth/teeth,
+                        placed = add(teeth, x, y, layer, -1, q.id, 'mesh', alpha, -q.ratio*q.teeth/teeth,
                             meshPhase(q.phase, q.teeth, teeth, alpha));
-                        placed = true;
                     }
             }
             failed = placed ? 0 : failed + 1;
-            if (placed) here.push(parts[parts.length - 1]);
+            if (placed) here.push(placed), ++count;
         }
     }
     return machine;
+}
+
+// The path of a band round two pulleys, open, not crossed: counter clockwise round the far side of the first, straight
+// across to the second, round its far side, and straight back. beta is the angle from the line of centres to where
+// the band leaves a pulley. points are places along it, close together on the curves, each [x, y, heading].
+function beltPath(r1, r2, x1, y1, x2, y2)
+{
+    const d = Math.hypot(x2 - x1, y2 - y1), a = Math.atan2(y2 - y1, x2 - x1), beta = Math.acos((r1 - r2)/d);
+    const arc1 = r1*(2*Math.PI - 2*beta), run = Math.sqrt(d*d - (r1 - r2)**2), arc2 = r2*2*beta;
+    const path = {r1, r2, x1, y1, x2, y2, a, beta, arc1, run, arc2, length: arc1 + arc2 + 2*run, points: []};
+    const curve = (from, length) =>
+    {
+        const steps = Math.max(2, Math.ceil(length/.07));
+        for (let k = 0; k < steps; ++k) path.points.push(beltAt(path, from + length*k/steps));
+    };
+    curve(0, arc1);
+    path.points.push(beltAt(path, arc1));
+    curve(arc1 + run, arc2);
+    path.points.push(beltAt(path, arc1 + run + arc2));
+    return path;
+}
+
+// where a point is that has gone a distance s along a band's path, and which way it is heading
+function beltAt(path, s)
+{
+    const {r1, r2, x1, y1, x2, y2, a, beta, arc1, run, arc2, length} = path;
+    s = (s % length + length) % length;
+    let angle, cx = x1, cy = y1, r = r1, along = 0;
+    if (s < arc1) angle = a + beta + s/r1;
+    else if (s < arc1 + run) angle = a - beta, along = s - arc1;
+    else if (s < arc1 + run + arc2) angle = a - beta + (s - arc1 - run)/r2, cx = x2, cy = y2, r = r2;
+    else angle = a + beta, cx = x2, cy = y2, r = r2, along = s - arc1 - run - arc2;
+    // on a straight run it leaves the circle at that angle and carries on along the tangent
+    const heading = angle + Math.PI/2;
+    return [cx + r*Math.cos(angle) + along*Math.cos(heading), cy + r*Math.sin(angle) + along*Math.sin(heading), heading];
 }
 
 // Every part's angle is its ratio times how far the drive has turned, plus its phase, so the machine is exact at any
@@ -359,44 +474,23 @@ function gearWindows(teeth, style)
     return {hub, rim, angles, inner: () => mid, outer: () => mid};
 }
 
-// A gear as triangles: flat arrays of positions, normals, uvs and indices, the gear lying in XY with its back face at
-// z = 0. Asked for part of the turn only, it gives that sector as a closed piece of its own, for the shatter.
+// A wheel as triangles: flat arrays of positions, normals, uvs and indices, the wheel lying in XY with its back face
+// at z = 0. Asked for part of the turn only, it gives that sector as a closed piece of its own, for the shatter.
 //
-// The gear is walked round by angle. At each sample there are six radii: the axle hole, the edge of the hub's boss,
-// the inner and outer edge of whatever is cut out there, the step up to the rim, and the tooth outline. Between two
-// samples that makes four strips of face, front and back, with walls on the hole, the outline, the opening and the
-// two steps. The boss stands a little proud and the web between hub and rim is sunk, as on a real wheel, so each
-// gear catches the light on more than one level. Every vertex of one sample is shared with the next, so the surface
-// is closed, and where an opening has no width its walls vanish into the face.
+// The wheel is walked round by angle. At each sample angle radiiAt gives six radii, which bound four strips of
+// metal with an opening between the second and third: the axle hole, the edge of the hub's boss, the inner and outer
+// edge of whatever is cut out there, a step, and the outline. heights says how high each strip stands. Between two
+// samples that makes four strips of face, front and back, and a wall wherever two neighbours differ in height: on
+// the hole, the outline, round an opening, and at the steps. Every vertex of one sample is shared with the next, so
+// the surface is closed, and where an opening has no width its walls vanish into the face.
+//
 // rMin cuts the middle out of a piece: a shard of a wheel that had a pinion in front of it keeps only the metal
 // outside the pinion's reach. Everything inside that radius is drawn in to it, and the cut gets a wall.
-const GEAR_BOSS = .035;            // how far the hub stands proud of the rim
-const GEAR_WEB = .62;              // the sunk web's thickness, as a share of the gear's
-
-function gearMeshData(teeth, style, a0 = 0, a1 = 2*Math.PI, rMin = 0)
+function ringMeshData(samples, radiiAt, heights, uvScale, a0, a1, rMin)
 {
-    const windows = gearWindows(teeth, style), pitch = 2*Math.PI/teeth, whole = a1 - a0 > 2*Math.PI - 1e-9;
-    const root = gearRootR(teeth), boss = windows.hub - .03, step = windows.rim + (root - windows.rim)*.3;
-    // strip k runs from radius STRIP_FROM[k] to the next one up, and stands this high; a wheel too small to have
-    // a web is flat but for its boss
-    const z0 = 0, z1 = GEAR_THICK, zBoss = GEAR_THICK + GEAR_BOSS;
-    const zWeb = windows.rim - windows.hub > .12 ? GEAR_THICK*GEAR_WEB : GEAR_THICK;
-    const stripFrom = [0, 1, 3, 4], stripZ = [zBoss, zWeb, zWeb, z1];
-
-    // sample angles: the corners of every tooth and every opening, brought into the sector and put in order
-    const samples = [a0, a1];
-    const take = a =>
-    {
-        a = a0 + ((a - a0) % (2*Math.PI) + 2*Math.PI) % (2*Math.PI);
-        if (a < a1) samples.push(a);
-    };
-    const toothAngles = gearToothAngles(teeth);
-    for (let k = 0; k < teeth; ++k)
-        for (const offset of toothAngles) take(k*pitch + offset);
-    for (const a of windows.angles) take(a);
-    samples.sort((a, b) => a - b);
-
-    const positions = [], normals = [], uvs = [], indices = [], uvScale = .5/gearOuterR(teeth);
+    const whole = a1 - a0 > 2*Math.PI - 1e-9, z0 = 0, stripFrom = [0, 1, 3, 4];
+    samples = samples.slice().sort((a, b) => a - b);
+    const positions = [], normals = [], uvs = [], indices = [];
     // four corners in order round the quad, wound counter clockwise seen from outside; a quad with no area is
     // skipped, and one with two corners together is a triangle
     const quad = (ax, ay, az, bx, by, bz, cx, cy, cz, dx, dy, dz) =>
@@ -414,45 +508,51 @@ function gearMeshData(teeth, style, a0 = 0, a1 = 2*Math.PI, rMin = 0)
         indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
     };
     let last, lastC = 0, lastS = 0, lastAngle = -1e9, c = 0, s = 0, r;
-    // a wall standing on the curve at ring k between the last sample and this one, from height za up to zb. It faces
-    // outward, away from the axle, or inward when flipped
-    const wall = (k, za, zb, inward) =>
+    // a wall standing on the curve at ring k between the last sample and this one, between two heights. It faces
+    // away from the axle when the metal inside it is the taller, toward it when the metal outside is
+    const wall = (k, inside, outside) =>
     {
+        if (inside === outside) return;
         const px = last[k]*lastC, py = last[k]*lastS, x = r[k]*c, y = r[k]*s;
-        inward ? quad(x, y, za, px, py, za, px, py, zb, x, y, zb) : quad(px, py, za, x, y, za, x, y, zb, px, py, zb);
+        inside > outside ? quad(px, py, outside, x, y, outside, x, y, inside, px, py, inside) :
+                           quad(x, y, inside, px, py, inside, px, py, outside, x, y, outside);
     };
     // The radial edge of a sector, the cut face. Each strip's face runs from the back up to its own height. Where a
-    // strip is taller than its neighbour, the hub over the web and the rim over the web, its face has a corner at
-    // the web's height on that side, so the two meet edge to edge with the step's wall between them.
+    // strip is taller than a neighbour it touches, its face has a corner at the neighbour's height on that side, so
+    // the two meet edge to edge with the step's wall between them. The face is a fan of triangles from a corner on
+    // the side that has no such extra corner.
     const cap = (cc, ss, rr, flip) =>
     {
-        const face = (...p) => // a fan of triangles over the corners given as radius, height pairs
+        for (let k = 0; k < 4; ++k)
         {
-            for (let k = 2; k + 2 < p.length; k += 2)
-                flip ? quad(rr[p[k+2]]*cc, rr[p[k+2]]*ss, p[k+3], rr[p[k]]*cc, rr[p[k]]*ss, p[k+1], rr[p[0]]*cc, rr[p[0]]*ss, p[1], rr[p[0]]*cc, rr[p[0]]*ss, p[1]) :
-                       quad(rr[p[0]]*cc, rr[p[0]]*ss, p[1], rr[p[k]]*cc, rr[p[k]]*ss, p[k+1], rr[p[k+2]]*cc, rr[p[k+2]]*ss, p[k+3], rr[p[k+2]]*cc, rr[p[k+2]]*ss, p[k+3]);
-        };
-        face(0, z0, 1, z0, 1, zWeb, 1, zBoss, 0, zBoss);
-        face(1, z0, 2, z0, 2, zWeb, 1, zWeb);
-        face(3, z0, 4, z0, 4, zWeb, 3, zWeb);
-        face(5, z0, 5, z1, 4, z1, 4, zWeb, 4, z0);
+            const i = stripFrom[k], a = rr[i], b = rr[i + 1], h = heights[k];
+            // a neighbour only counts when it touches: the two middle strips do not when the opening is between them
+            const touches = j => j >= 0 && j < 4 && (j + k !== 3 || rr[3] - rr[2] <= 1e-9);
+            const lowIn = touches(k - 1) && heights[k - 1] < h ? heights[k - 1] : h;
+            const lowOut = touches(k + 1) && heights[k + 1] < h ? heights[k + 1] : h;
+            // corners as radius, height, going round; the fan starts at the bottom corner of the plain side
+            const p = lowIn < h ? [b, z0, b, lowOut, b, h, a, h, a, lowIn, a, z0] : [a, z0, b, z0, b, lowOut, b, h, a, h];
+            for (let j = 2; j + 2 < p.length; j += 2)
+                flip ? quad(p[j+2]*cc, p[j+2]*ss, p[j+3], p[j]*cc, p[j]*ss, p[j+1], p[0]*cc, p[0]*ss, p[1], p[0]*cc, p[0]*ss, p[1]) :
+                       quad(p[0]*cc, p[0]*ss, p[1], p[j]*cc, p[j]*ss, p[j+1], p[j+2]*cc, p[j+2]*ss, p[j+3], p[j+2]*cc, p[j+2]*ss, p[j+3]);
+        }
     };
     for (const a of samples)
     {
         if (a - lastAngle < 1e-7) continue;
-        // on a whole gear the last sample is the first again, exactly, so the ring closes
+        // on a whole wheel the last sample is the first again, exactly, so the ring closes
         const at = whole && a === a1 ? a0 : a;
         c = Math.cos(at), s = Math.sin(at);
+        r = radiiAt(at);
         // an opening thinner than a hair is closed, so its two walls never lie on top of each other
-        const inner = windows.inner(at), outer = windows.outer(at);
-        r = [AXLE_R, boss, inner, outer - inner < 1e-5 ? inner : outer, step, gearProfileRadius(teeth, at)];
+        if (r[3] - r[2] < 1e-5) r[3] = r[2];
         // the height of the metal at the cut: that of the first strip that still has some width here
-        let cutZ = z1;
+        let cutZ = heights[3];
         if (rMin)
         {
             for (let k = 0; k < 5; ++k) r[k] = Math.max(r[k], rMin);
             for (let k = 3; k >= 0; --k)
-                if (r[stripFrom[k] + 1] - r[stripFrom[k]] > 1e-9) cutZ = stripZ[k];
+                if (r[stripFrom[k] + 1] - r[stripFrom[k]] > 1e-9) cutZ = heights[k];
             r.cutZ = cutZ;
         }
         if (last)
@@ -460,26 +560,85 @@ function gearMeshData(teeth, style, a0 = 0, a1 = 2*Math.PI, rMin = 0)
             for (let k = 0; k < 4; ++k)
             {
                 // front and back faces of a strip
-                const i = stripFrom[k], j = i + 1, z = stripZ[k];
+                const i = stripFrom[k], j = i + 1, z = heights[k];
                 quad(last[i]*lastC, last[i]*lastS, z, last[j]*lastC, last[j]*lastS, z, r[j]*c, r[j]*s, z, r[i]*c, r[i]*s, z);
                 quad(r[i]*c, r[i]*s, z0, r[j]*c, r[j]*s, z0, last[j]*lastC, last[j]*lastS, z0, last[i]*lastC, last[i]*lastS, z0);
             }
             if (rMin) // the cut, as high as the metal stands at each end of it
                 quad(r[0]*c, r[0]*s, z0, last[0]*lastC, last[0]*lastS, z0, last[0]*lastC, last[0]*lastS, last.cutZ, r[0]*c, r[0]*s, cutZ);
-            else wall(0, z0, zBoss, true);  // the axle hole
-            if (r[1] > rMin)
-                wall(1, zWeb, zBoss, false); // the step down off the boss
+            else wall(0, z0, heights[0]);               // the axle hole
+            if (r[1] > rMin) wall(1, heights[0], heights[1]); // the step off the boss
             if (last[3] - last[2] > 1e-9 || r[3] - r[2] > 1e-9)
-                wall(2, z0, zWeb, false), wall(3, z0, zWeb, true); // the two sides of an opening, where it has width
-            if (r[4] > rMin)
-                wall(4, zWeb, z1, true);    // the step up to the rim
-            wall(5, z0, z1, false);         // the teeth
+                wall(2, heights[1], z0), wall(3, z0, heights[2]); // the two sides of an opening, where it has width
+            else wall(2, heights[1], heights[2]);
+            if (r[4] > rMin) wall(4, heights[2], heights[3]); // the step at the rim
+            wall(5, heights[3], z0);                    // the outline
         }
         else if (!whole) cap(c, s, r, false);
         last = r, lastC = c, lastS = s, lastAngle = a;
     }
     if (!whole) cap(lastC, lastS, last, true);
     return {positions, normals, uvs, indices};
+}
+
+// bring angles into a sector that starts at a0, keeping those inside it, with the sector's own two ends
+function sectorSamples(angles, a0, a1)
+{
+    const samples = [a0, a1];
+    for (let a of angles)
+    {
+        a = a0 + ((a - a0) % (2*Math.PI) + 2*Math.PI) % (2*Math.PI);
+        if (a < a1) samples.push(a);
+    }
+    return samples;
+}
+
+// A gear: sampled at the corners of every tooth and every opening. The hub's boss stands a little proud and the web
+// between hub and rim is sunk, as on a real wheel, so each gear catches the light on more than one level.
+const GEAR_BOSS = .035;            // how far the hub stands proud of the rim
+const GEAR_WEB = .62;              // the sunk web's thickness, as a share of the gear's
+
+function gearMeshData(teeth, style, a0 = 0, a1 = 2*Math.PI, rMin = 0)
+{
+    const windows = gearWindows(teeth, style), pitch = 2*Math.PI/teeth, angles = windows.angles.slice();
+    const root = gearRootR(teeth), boss = windows.hub - .03, step = windows.rim + (root - windows.rim)*.3;
+    // a wheel too small to have a web is flat but for its boss
+    const web = windows.rim - windows.hub > .12 ? GEAR_THICK*GEAR_WEB : GEAR_THICK;
+    const toothAngles = gearToothAngles(teeth);
+    for (let k = 0; k < teeth; ++k)
+        for (const offset of toothAngles) angles.push(k*pitch + offset);
+    return ringMeshData(sectorSamples(angles, a0, a1),
+        a => [AXLE_R, boss, windows.inner(a), windows.outer(a), step, gearProfileRadius(teeth, a)],
+        [GEAR_THICK + GEAR_BOSS, web, web, GEAR_THICK], .5/gearOuterR(teeth), a0, a1, rMin);
+}
+
+// A pulley: a smooth wheel for a belt. The band rides on its seat, radius r, with a flange behind it to keep it
+// on and nothing in front, so a band can be slid on and off from the front. A ring of holes shows it turning.
+const PULLEY_LIP = .08;            // how far the flange stands out past the seat
+const PULLEY_FLANGE = .05;         // how thick the flange is
+
+function pulleyMeshData(r, a0 = 0, a1 = 2*Math.PI, rMin = 0)
+{
+    const boss = AXLE_R + .07, count = 5, step = 2*Math.PI/count, mid = (boss + r)/2, angles = [];
+    const rho = Math.min((r - boss)*.3, mid*Math.sin(step/2)*.7), reach = Math.asin(rho/mid);
+    const closed = Math.sqrt(mid*mid - rho*rho), holes = r - boss > .25;
+    for (let k = 0; k < 64; ++k) angles.push(k*2*Math.PI/64);
+    if (holes)
+        for (let k = 0; k < count; ++k)
+            for (let j = 0; j <= 6; ++j)
+            {
+                const d = reach*Math.sin(Math.PI/2*j/6);
+                angles.push(k*step - d, k*step + d);
+            }
+    const chord = (a, sign) =>
+    {
+        const d = Math.abs(a - Math.round(a/step)*step);
+        if (!holes || d >= reach) return holes ? closed : mid;
+        const s = mid*Math.sin(d);
+        return mid*Math.cos(d) + sign*Math.sqrt(Math.max(rho*rho - s*s, 0));
+    };
+    return ringMeshData(sectorSamples(angles, a0, a1), a => [AXLE_R, boss, chord(a, -1), chord(a, 1), r, r + PULLEY_LIP],
+        [GEAR_THICK + GEAR_BOSS, GEAR_THICK, GEAR_THICK, PULLEY_FLANGE], .5/(r + PULLEY_LIP), a0, a1, rMin);
 }
 
 // Which living gear a ray hits first, by its front face taken as a plain disc: the id, or -1. The ray has to be
@@ -520,7 +679,7 @@ function shatterPlan(machine, id, seed, angle = 0)
     for (let k = 0; k < 6; ++k) sum += widths[k] = .6 + random();
     for (const q of machine.parts)
         if (q.alive && q.axle === p.axle && q.layer > p.layer) rMin = Math.max(rMin, q.outerR + .03);
-    const root = gearRootR(p.teeth), room = rMin < root - .12, inside = Math.max(rMin, AXLE_R*1.5);
+    const root = p.kind === 'pulley' ? p.r : gearRootR(p.teeth), room = rMin < root - .12, inside = Math.max(rMin, AXLE_R*1.5);
     for (let k = 0, a0 = random()*2*Math.PI; k < 6; ++k)
     {
         const a1 = a0 + widths[k]/sum*2*Math.PI, mid = (a0 + a1)/2 + angle;
@@ -643,11 +802,18 @@ function buildBrushedMap()
     }, BRUSH_DEPTH);
 }
 
-// gears of one tooth count and style share a mesh
-function gearMesh(teeth, style)
+// a part's shape as the sim's triangles, whole or a sector of it: a gear's or a pulley's
+function partMeshData(p, a0, a1, rMin)
 {
-    const key = teeth + style;
-    gearMeshCache.has(key) || gearMeshCache.set(key, meshFromData(gearMeshData(teeth, style)));
+    return p.kind === 'pulley' ? pulleyMeshData(p.r, a0, a1, rMin) : gearMeshData(p.teeth, p.style, a0, a1, rMin);
+}
+
+// gears of one tooth count and style share a mesh; a pulley's is its own, by its size
+function partKey(p) { return p.kind === 'pulley' ? 'pulley' + p.r : p.teeth + p.style; }
+function partMesh(p)
+{
+    const key = partKey(p);
+    gearMeshCache.has(key) || gearMeshCache.set(key, meshFromData(partMeshData(p)));
     return gearMeshCache.get(key);
 }
 
@@ -801,7 +967,7 @@ function addAccent(object, p)
 {
     if (p.accent === 'engraved') object.normalMap = snailedMap, object.normalScale = 1;
     if (p.accent !== 'enamel') return;
-    const key = p.teeth + p.style;
+    const key = partKey(p);
     inlayMeshCache.has(key) || inlayMeshCache.set(key, meshFromData(inlayData(gearMeshData(p.teeth, p.style))));
     addInlay(object, inlayMeshCache.get(key), p.tone);
 }
@@ -818,7 +984,7 @@ function axleMesh(topLayer)
 function ensurePartObject(machine, p)
 {
     if (partObjects[p.id]) return partObjects[p.id];
-    const o = partObjects[p.id] = new EngineObject3D(vec3(p.x, p.y, layerZ(p.layer)), gearMesh(p.teeth, p.style));
+    const o = partObjects[p.id] = new EngineObject3D(vec3(p.x, p.y, layerZ(p.layer)), partMesh(p));
     setMetal(o, partMetal(machine, p.id));
     addAccent(o, p);
     if (!axleObjects[p.axle])
@@ -846,7 +1012,8 @@ function clearMachineObjects()
 {
     for (const o of partObjects) o && o.destroy();
     for (const o of axleObjects) o && o.destroy();
-    partObjects.length = axleObjects.length = 0;
+    for (const belt of beltObjects) belt && (belt.band.destroy(), belt.mesh.dispose());
+    partObjects.length = axleObjects.length = beltObjects.length = 0;
 }
 
 // Put every gear where the solver says it is: turned to its angle, and, while the machine is assembling, as far in
@@ -915,7 +1082,14 @@ function rerollMachine(seed)
             leave(partObjects[p.id], p.id);
         }
         for (const a of machine.axles) leave(axleObjects[a.id], lowest[a.id]);
-        partObjects.length = axleObjects.length = 0;
+        // a band comes off just ahead of the pulley it was put on with
+        for (let i = 0; i < beltObjects.length; ++i)
+            if (beltObjects[i])
+            {
+                leave(beltObjects[i].band, machine.belts[i].to + .5);
+                shards[shards.length - 1].mesh = beltObjects[i].mesh;
+            }
+        partObjects.length = axleObjects.length = beltObjects.length = 0;
     }
     machine = generateMachine(seed);
     // the first part appears only once the old machine is well clear in front of the plate
@@ -927,7 +1101,7 @@ function rerollMachine(seed)
 // once a new machine has finished building, the gear meshes only the old one used are let go
 function evictGearMeshes()
 {
-    const used = new Set(machine.parts.map(p => p.teeth + p.style));
+    const used = new Set(machine.parts.map(partKey));
     for (const cache of [gearMeshCache, inlayMeshCache])
         for (const [key, mesh] of cache)
             if (!used.has(key)) mesh.dispose(), cache.delete(key);
@@ -935,7 +1109,94 @@ function evictGearMeshes()
 }
 
 ///////////////////////////////////////////////////////////////////////////////
-//SHATTER - a clicked gear breaks into the pieces the sim planned for it
+// BELTS - a studded leather band round two pulleys, travelling at the speed of the driver's rim
+
+const BAND_THICK = .035;           // the band's thickness, out from the pulleys' seats
+const BAND_BACK = PULLEY_FLANGE + .012, BAND_FRONT = GEAR_THICK - .012; // it rides between the flange and the front
+const STUD_SPACING = .2;
+const beltObjects = [];
+let studMesh;
+
+// The band as a mesh in the frame of its driven pulley: a flat strip along the path with a wall on each side. Its
+// path runs counter clockwise, so out is always to the right of the way it is going.
+function bandMesh(path)
+{
+    const mesh = new Mesh, {points} = path, color = rgb(.2, .12, .07), half = BAND_THICK/2;
+    const corner = (p, side, z) => vec3(p[0] - path.x2 + side*half*Math.sin(p[2]), p[1] - path.y2 - side*half*Math.cos(p[2]), z);
+    for (let i = 0; i < points.length; ++i)
+    {
+        const p = points[i], q = points[(i + 1) % points.length];
+        mesh.addQuad(corner(p, -1, BAND_FRONT), corner(p, 1, BAND_FRONT), corner(q, 1, BAND_FRONT), corner(q, -1, BAND_FRONT), color);
+        mesh.addQuad(corner(p, 1, BAND_BACK), corner(q, 1, BAND_BACK), corner(q, 1, BAND_FRONT), corner(p, 1, BAND_FRONT), color);
+        mesh.addQuad(corner(q, -1, BAND_BACK), corner(p, -1, BAND_BACK), corner(p, -1, BAND_FRONT), corner(q, -1, BAND_FRONT), color);
+    }
+    return mesh;
+}
+
+// a belt's objects are made when its driven pulley is: the band, and the studs that ride on it as its children
+function ensureBeltObject(machine, index)
+{
+    if (beltObjects[index]) return beltObjects[index];
+    const b = machine.belts[index], p1 = machine.parts[b.from], p2 = machine.parts[b.to];
+    const path = beltPath(p1.r + BAND_THICK/2, p2.r + BAND_THICK/2, p1.x, p1.y, p2.x, p2.y), mesh = bandMesh(path);
+    const band = new EngineObject3D(vec3(p2.x, p2.y, layerZ(b.layer)), mesh);
+    band.specular = .15;
+    band.shininess = 8;
+    const count = Math.round(path.length/STUD_SPACING), studs = [];
+    for (let k = 0; k < count; ++k)
+    {
+        const stud = band.addChild(new EngineObject3D(vec3(), studMesh));
+        setMetal(stud, METALS[0]);
+        stud.normalMap = undefined;
+        studs.push(stud);
+    }
+    return beltObjects[index] = {band, mesh, studs, path, spacing: path.length/count};
+}
+
+// carry every band round by how far its driver's rim has turned, and bring it in with its driven pulley
+function updateBelts(t)
+{
+    for (let i = 0; i < machine.belts.length; ++i)
+    {
+        const b = machine.belts[i], p1 = machine.parts[b.from], p2 = machine.parts[b.to];
+        if (!p1.alive || !p2.alive) continue;
+        const offset = partDropOffset(machine, p2.id, t);
+        if (offset === Infinity) continue;
+        const {band, studs, path, spacing} = ensureBeltObject(machine, i);
+        const k = offset ? clamp((1 - (p2.bornAt - t)/DROP_TIME)*2.5, 0, 1) : 1;
+        band.pos3D = vec3(p2.x, p2.y, layerZ(b.layer) + offset);
+        band.scale3D = vec3(k*k*(3 - 2*k));
+        const travel = path.r1*machineAngle(machine, p1.id, t), z = (BAND_BACK + BAND_FRONT)/2;
+        for (let j = 0; j < studs.length; ++j)
+        {
+            const [x, y, heading] = beltAt(path, j*spacing + travel);
+            studs[j].pos3D = vec3(x - path.x2, y - path.y2, z);
+            studs[j].rotation3D = vec3(0, 0, heading);
+        }
+    }
+}
+
+// a pulley of this belt broke: the band snaps and is gone, leaving a puff of dust along where it ran
+function snapBelts(id)
+{
+    for (let i = 0; i < machine.belts.length; ++i)
+    {
+        const b = machine.belts[i], belt = beltObjects[i];
+        if (!belt || b.from !== id && b.to !== id) continue;
+        const random = simRandom(machine.seed*29 + i), z = layerZ(b.layer) + (BAND_BACK + BAND_FRONT)/2;
+        for (let k = 0; k < 40; ++k)
+        {
+            const [x, y] = beltAt(belt.path, belt.path.length*random());
+            spawnDust(METALS[0], x, y, z, b.layer, random()*2*PI, random);
+        }
+        belt.band.destroy();
+        belt.mesh.dispose();
+        beltObjects[i] = undefined;
+    }
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// SHATTER - a clicked gear breaks into the pieces the sim planned for it
 
 const SHARD_GRAVITY = 24;
 const SHARD_CLEAR_Z = layerZ(LAYER_COUNT - 1) + GEAR_THICK + .45; // in front of every layer: free to tumble and fall
@@ -958,7 +1219,7 @@ function shatterPart(id)
         if (sector.big)
         {
             // a piece of the gear itself, cut along the sector's edges, starting exactly where it was
-            const data = gearMeshData(p.teeth, p.style, sector.a0, sector.a1, sector.rMin), mesh = meshFromData(data);
+            const data = partMeshData(p, sector.a0, sector.a1, sector.rMin), mesh = meshFromData(data);
             const o = new EngineObject3D(vec3(p.x, p.y, z), mesh);
             o.rotation3D = vec3(0, 0, angle);
             setMetal(o, metal);
@@ -968,25 +1229,32 @@ function shatterPart(id)
             inlay && addInlay(o, inlay, p.tone);
             shards.push({o, mesh, inlay, vx: sector.vx, vy: sector.vy, vz: sector.vz, spin: sector.spin, life: 6});
         }
-        // dust along the break: specks of the same metal, which fly only where nothing is in front of them
+        // dust along the break
         for (let k = 0; k < DUST_PER_SECTOR; ++k)
         {
-            const a = sector.a0 + (sector.a1 - sector.a0)*random() + angle;
-            const r = p.outerR*(.25 + .75*Math.sqrt(random())), x = p.x + r*Math.cos(a), y = p.y + r*Math.sin(a);
-            const free = !machineCoveredAt(machine, x, y, p.layer), size = .03 + .05*random();
-            const o = new EngineObject3D(vec3(x, y, z + GEAR_THICK*random()), dustMesh);
-            o.scale3D = vec3(size);
-            o.rotation3D = vec3(random()*6, random()*6, random()*6);
-            o.castShadow = false;
-            setMetal(o, metal);
-            shards.push({o, dust: size, vx: (free ? 2 : .5)*Math.cos(a)*random(), vy: (free ? 2 : .5)*Math.sin(a)*random(),
-                vz: free ? 2 + 6*random() : 0, spin: [random()*20 - 10, random()*20 - 10, 0],
-                life: DUST_LIFE*(.5 + .5*random())*(free ? 1.6 : 1)});
+            const a = sector.a0 + (sector.a1 - sector.a0)*random() + angle, r = p.outerR*(.25 + .75*Math.sqrt(random()));
+            spawnDust(metal, p.x + r*Math.cos(a), p.y + r*Math.sin(a), z + GEAR_THICK*random(), p.layer, a, random);
         }
     }
+    snapBelts(id);
     // a glint where it broke
     shatterLight.pos3D = vec3(p.x, p.y, z + 1.2);
     shatterLightAge = 0;
+}
+
+// a speck of metal thrown off a break, heading the way of angle a. It flies only where nothing is in front of it,
+// and otherwise just crumbles away where it is
+function spawnDust(metal, x, y, z, layer, a, random)
+{
+    const free = !machineCoveredAt(machine, x, y, layer), size = .03 + .05*random();
+    const o = new EngineObject3D(vec3(x, y, z), dustMesh);
+    o.scale3D = vec3(size);
+    o.rotation3D = vec3(random()*6, random()*6, random()*6);
+    o.castShadow = false;
+    setMetal(o, metal);
+    shards.push({o, dust: size, vx: (free ? 2 : .5)*Math.cos(a)*random(), vy: (free ? 2 : .5)*Math.sin(a)*random(),
+        vz: free ? 2 + 6*random() : 0, spin: [random()*20 - 10, random()*20 - 10, 0],
+        life: DUST_LIFE*(.5 + .5*random())*(free ? 1.6 : 1)});
 }
 
 // Pieces leave straight toward the camera until they are in front of every layer, and only then start to tumble
@@ -1127,6 +1395,7 @@ function buildLights()
     new Light3D(vec3(9, -4, 4), 15, rgb(.55, .7, 1), .7);
     shatterLight = new Light3D(vec3(), 7, rgb(1, .9, .7), 0);
     dustMesh = buildBox(vec3(1, 1, .35));
+    studMesh = buildBox(vec3(.07, BAND_THICK + .03, BAND_FRONT - BAND_BACK + .02));
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -1144,6 +1413,7 @@ function gameInit()
     titleStart = .3;
     if (cinematicMode) hudVisible = false, titleStart = .5;
     updateMachineObjects(machineTime);
+    updateBelts(machineTime);
     frameCamera();
 }
 
@@ -1164,6 +1434,7 @@ function gameUpdate()
     twoFingerTap = false;
     machineTime += dt;
     updateMachineObjects(machineTime);
+    updateBelts(machineTime);
     updateShards(dt);
     if (machineTime > meshEvictAt) evictGearMeshes();
     frameCamera();
