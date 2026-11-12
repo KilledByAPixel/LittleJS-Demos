@@ -104,6 +104,8 @@ const RATIO_MIN = .12;             // slower than this share of the drive's spee
 const PART_TARGET = 70;
 const STACK_CHANCE = .38;          // how often a new gear goes on top of an old one instead of beside it
 const LAYER_SHARE = [.36, .28, .21, .15]; // the share of a machine each layer holds, thinning toward the front
+// the most teeth a wheel may have on each layer: the front layers stay small and open so the ones under them show
+const LAYER_TEETH_MAX = [72, 60, 48, 36];
 const GROW_PATIENCE = 700;         // failed tries in a row before the plate is called full
 
 function layerZ(layer) { return .15 + layer*LAYER_GAP; }
@@ -140,17 +142,18 @@ function generateMachine(seed, target = PART_TARGET)
     const between = (a, b) => a + Math.floor(random()*(b - a + 1));
     const machine = {seed, parts: [], axles: [], belts: [], groups: [{a0: 0, t0: 0, tau: 0}]};
     const {parts, axles} = machine;
-    const styleFor = teeth =>
+    // small pinions are solid; a wheel is cut out, always on the upper layers, where a blank disc would hide the rest
+    const styleFor = (teeth, layer) =>
     {
         const k = random();
-        return teeth < 22 ? 'solid' : k < .45 ? 'spokes' : k < .65 ? 'holes' : k < .82 ? 'crescent' : 'solid';
+        return teeth < 22 ? 'solid' : k < .5 ? 'spokes' : k < .72 ? 'holes' : k < .88 || layer ? 'crescent' : 'solid';
     };
     const add = (teeth, x, y, layer, axle, parent, link, alpha, ratio, phase) =>
     {
         if (axle < 0) axle = axles.push({id: axles.length, x, y, topLayer: layer}) - 1;
         else axles[axle].topLayer = layer;
         parts.push({id: parts.length, kind: 'gear', layer, x, y, teeth, r: gearPitchR(teeth), outerR: gearOuterR(teeth),
-            style: styleFor(teeth), axle, parent, link, alpha, ratio, phase, group: 0, alive: true});
+            style: styleFor(teeth, layer), axle, parent, link, alpha, ratio, phase, group: 0, alive: true});
     };
     // the fastest a gear may turn sets the most teeth it may have
     const teethLimit = ratio => Math.floor(TOOTH_RATE_MAX*2*Math.PI/(Math.abs(ratio)*DRIVE_SPEED));
@@ -171,7 +174,7 @@ function generateMachine(seed, target = PART_TARGET)
             {
                 // on an axle from the layer below: a pinion over a wheel or a wheel over a pinion, never two of a size
                 const q = below[Math.floor(random()*below.length)];
-                const most = Math.min(TEETH_MAX, teethLimit(q.ratio));
+                const most = Math.min(LAYER_TEETH_MAX[layer], teethLimit(q.ratio));
                 const teeth = q.teeth >= 28 ? between(TEETH_MIN, 20) : between(28, Math.max(28, most));
                 if (teeth <= most && axles[q.axle].topLayer === q.layer &&
                     machineFits(machine, q.x, q.y, gearOuterR(teeth), layer, q.axle, -1))
@@ -182,7 +185,7 @@ function generateMachine(seed, target = PART_TARGET)
                 // beside a gear of this layer, leaning toward the newer ones so the layer reaches outward. The tooth
                 // count decides the speed, so only counts that keep it turning visibly are tried
                 const k = random(), q = here[Math.min(here.length - 1, Math.floor(here.length*(1 - k*k*.7)))];
-                const most = Math.min(TEETH_MAX, Math.floor(Math.abs(q.ratio)*q.teeth/RATIO_MIN));
+                const most = Math.min(LAYER_TEETH_MAX[layer], Math.floor(Math.abs(q.ratio)*q.teeth/RATIO_MIN));
                 const teeth = random() < .35 ? between(TEETH_MIN, 20) : between(20, Math.max(20, most));
                 if (teeth <= most)
                     for (let tries = 0; tries < 6 && !placed; ++tries)
@@ -257,47 +260,406 @@ function machineBreak(machine, id, t)
     return cut;
 }
 
+// The angles across one tooth where its outline turns a corner, as offsets from the tooth's centre: the foot of
+// each flank, points up it, the two tip corners, and the middle of the gap that follows. A mesh sampled at these
+// has crisp teeth for few triangles.
+function gearToothAngles(teeth)
+{
+    const pitch = 2*Math.PI/teeth, rp = gearPitchR(teeth), outer = rp + GEAR_MODULE, root = rp - 1.25*GEAR_MODULE;
+    const rb = rp*TOOTH_BASE, low = rb > root ? rb : root;
+    const halfAtPitch = pitch/4*(1 - TOOTH_BACKLASH) + TOOTH_INVOLUTE, half = [];
+    for (let k = 0; k <= 2; ++k)
+    {
+        const r = outer + (low - outer)*k/2, p = r > rb ? Math.acos(rb/r) : 0;
+        half.push(halfAtPitch - Math.tan(p) + p);
+    }
+    if (low > root) half.push(half[2] + TOOTH_UNDERCUT*(low - root)/low);
+    const out = [];
+    for (let i = half.length; i--;) out.push(-half[i]);
+    for (const h of half) out.push(h);
+    out.push(pitch/2);
+    return out;
+}
+
+// What is cut out of a gear's face. A wheel is described ring by ring: at every angle it is solid from the axle hole
+// out to inner(a), open from there to outer(a), and solid again out to the teeth. Where the two are equal there is
+// no opening. Both are continuous all the way round, so the mesh built from them has no seams. angles lists where
+// the openings turn corners, for the mesh to sample.
+//   spokes: straight arms of even width from a hub to a rim
+//   holes: a ring of round holes
+//   crescent: three curved slots, fat at one end and thin at the other, that show which way it turns
+function gearWindows(teeth, style)
+{
+    const root = gearRootR(teeth), hub = Math.max(AXLE_R + .09, root*.2), rim = root - Math.max(.1, root*.1);
+    const mid = (hub + rim)/2, depth = rim - hub, angles = [];
+    const nearest = (a, step) => a - Math.round(a/step)*step; // signed angle to the nearest multiple of step
+    if (style === 'spokes' && depth > .2)
+    {
+        const count = 4 + teeth%3, step = 2*Math.PI/count, w = Math.max(.045, root*.055);
+        for (let k = 0; k < count; ++k)
+            for (let j = 0; j <= 6; ++j)
+            {
+                const d = Math.asin(w/(rim + (hub - rim)*j/6));
+                angles.push(k*step - d, k*step + d);
+            }
+        // beside a spoke the opening's inner edge is the spoke's straight side, further round it is the hub
+        return {hub, rim, angles, outer: () => rim, inner: a =>
+        {
+            const d = Math.abs(nearest(a, step));
+            return d <= Math.asin(w/rim) ? rim : Math.max(hub, w/Math.sin(d));
+        }};
+    }
+    if (style === 'holes' && depth > .2)
+    {
+        const count = 5 + teeth%4, step = 2*Math.PI/count;
+        const rho = Math.min(depth*.4, mid*Math.sin(step/2)*.75), reach = Math.asin(rho/mid);
+        const closed = Math.sqrt(mid*mid - rho*rho);
+        for (let k = 0; k < count; ++k)
+            for (let j = 0; j <= 7; ++j)
+            {
+                const d = reach*Math.sin(Math.PI/2*j/7);
+                angles.push(k*step - d, k*step + d);
+            }
+        const chord = (a, sign) =>
+        {
+            const d = Math.abs(nearest(a, step));
+            if (d >= reach) return closed;
+            const s = mid*Math.sin(d);
+            return mid*Math.cos(d) + sign*Math.sqrt(Math.max(rho*rho - s*s, 0));
+        };
+        return {hub, rim, angles, inner: a => chord(a, -1), outer: a => chord(a, 1)};
+    }
+    if (style === 'crescent' && depth > .2)
+    {
+        const count = 3, step = 2*Math.PI/count, span = step*.74, drift = depth*.12;
+        for (let k = 0; k < count; ++k)
+            for (let j = 0; j <= 9; ++j)
+            {
+                const d = span/2*Math.sin(Math.PI/2*j/9);
+                angles.push(k*step - d, k*step + d);
+            }
+        // u runs -1 to 1 along a slot; its centre line drifts outward along it, and between slots drifts back
+        const shape = (a, sign) =>
+        {
+            const u = nearest(a, step)/(span/2);
+            if (Math.abs(u) >= 1)
+                return mid + drift*Math.sign(u)*Math.min(Math.abs(nearest(a - step/2, step))/((step - span)/2), 1);
+            return mid + drift*u + sign*depth*.3*Math.sqrt(1 - u*u)*(.4 + .6*(u + 1)/2);
+        };
+        return {hub, rim, angles, inner: a => shape(a, -1), outer: a => shape(a, 1)};
+    }
+    return {hub, rim, angles, inner: () => mid, outer: () => mid};
+}
+
+// A gear as triangles: flat arrays of positions, normals, uvs and indices, the gear lying in XY with its back face at
+// z = 0. Asked for part of the turn only, it gives that sector as a closed piece of its own, for the shatter.
+//
+// The gear is walked round by angle. At each sample there are six radii: the axle hole, the edge of the hub's boss,
+// the inner and outer edge of whatever is cut out there, the step up to the rim, and the tooth outline. Between two
+// samples that makes four strips of face, front and back, with walls on the hole, the outline, the opening and the
+// two steps. The boss stands a little proud and the web between hub and rim is sunk, as on a real wheel, so each
+// gear catches the light on more than one level. Every vertex of one sample is shared with the next, so the surface
+// is closed, and where an opening has no width its walls vanish into the face.
+const GEAR_BOSS = .035;            // how far the hub stands proud of the rim
+const GEAR_WEB = .62;              // the sunk web's thickness, as a share of the gear's
+
+function gearMeshData(teeth, style, a0 = 0, a1 = 2*Math.PI)
+{
+    const windows = gearWindows(teeth, style), pitch = 2*Math.PI/teeth, whole = a1 - a0 > 2*Math.PI - 1e-9;
+    const root = gearRootR(teeth), boss = windows.hub - .03, step = windows.rim + (root - windows.rim)*.3;
+    // strip k runs from radius STRIP_FROM[k] to the next one up, and stands this high; a wheel too small to have
+    // a web is flat but for its boss
+    const z0 = 0, z1 = GEAR_THICK, zBoss = GEAR_THICK + GEAR_BOSS;
+    const zWeb = windows.rim - windows.hub > .12 ? GEAR_THICK*GEAR_WEB : GEAR_THICK;
+    const stripFrom = [0, 1, 3, 4], stripZ = [zBoss, zWeb, zWeb, z1];
+
+    // sample angles: the corners of every tooth and every opening, brought into the sector and put in order
+    const samples = [a0, a1];
+    const take = a =>
+    {
+        a = a0 + ((a - a0) % (2*Math.PI) + 2*Math.PI) % (2*Math.PI);
+        if (a < a1) samples.push(a);
+    };
+    const toothAngles = gearToothAngles(teeth);
+    for (let k = 0; k < teeth; ++k)
+        for (const offset of toothAngles) take(k*pitch + offset);
+    for (const a of windows.angles) take(a);
+    samples.sort((a, b) => a - b);
+
+    const positions = [], normals = [], uvs = [], indices = [], uvScale = .5/gearOuterR(teeth);
+    // four corners in order round the quad, wound counter clockwise seen from outside; a quad with no area is
+    // skipped, and one with two corners together is a triangle
+    const quad = (ax, ay, az, bx, by, bz, cx, cy, cz, dx, dy, dz) =>
+    {
+        const ux = cx - ax, uy = cy - ay, uz = cz - az, vx = dx - bx, vy = dy - by, vz = dz - bz;
+        let nx = uy*vz - uz*vy, ny = uz*vx - ux*vz, nz = ux*vy - uy*vx;
+        const length = Math.hypot(nx, ny, nz);
+        if (length < 1e-14) return;
+        nx /= length, ny /= length, nz /= length;
+        const base = positions.length/3;
+        positions.push(ax, ay, az, bx, by, bz, cx, cy, cz, dx, dy, dz);
+        for (let k = 0; k < 4; ++k) normals.push(nx, ny, nz);
+        uvs.push(ax*uvScale + .5, ay*uvScale + .5, bx*uvScale + .5, by*uvScale + .5,
+            cx*uvScale + .5, cy*uvScale + .5, dx*uvScale + .5, dy*uvScale + .5);
+        indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    };
+    let last, lastC = 0, lastS = 0, lastAngle = -1e9, c = 0, s = 0, r;
+    // a wall standing on the curve at ring k between the last sample and this one, from height za up to zb. It faces
+    // outward, away from the axle, or inward when flipped
+    const wall = (k, za, zb, inward) =>
+    {
+        const px = last[k]*lastC, py = last[k]*lastS, x = r[k]*c, y = r[k]*s;
+        inward ? quad(x, y, za, px, py, za, px, py, zb, x, y, zb) : quad(px, py, za, x, y, za, x, y, zb, px, py, zb);
+    };
+    // The radial edge of a sector, the cut face. Each strip's face runs from the back up to its own height. Where a
+    // strip is taller than its neighbour, the hub over the web and the rim over the web, its face has a corner at
+    // the web's height on that side, so the two meet edge to edge with the step's wall between them.
+    const cap = (cc, ss, rr, flip) =>
+    {
+        const face = (...p) => // a fan of triangles over the corners given as radius, height pairs
+        {
+            for (let k = 2; k + 2 < p.length; k += 2)
+                flip ? quad(rr[p[k+2]]*cc, rr[p[k+2]]*ss, p[k+3], rr[p[k]]*cc, rr[p[k]]*ss, p[k+1], rr[p[0]]*cc, rr[p[0]]*ss, p[1], rr[p[0]]*cc, rr[p[0]]*ss, p[1]) :
+                       quad(rr[p[0]]*cc, rr[p[0]]*ss, p[1], rr[p[k]]*cc, rr[p[k]]*ss, p[k+1], rr[p[k+2]]*cc, rr[p[k+2]]*ss, p[k+3], rr[p[k+2]]*cc, rr[p[k+2]]*ss, p[k+3]);
+        };
+        face(0, z0, 1, z0, 1, zWeb, 1, zBoss, 0, zBoss);
+        face(1, z0, 2, z0, 2, zWeb, 1, zWeb);
+        face(3, z0, 4, z0, 4, zWeb, 3, zWeb);
+        face(5, z0, 5, z1, 4, z1, 4, zWeb, 4, z0);
+    };
+    for (const a of samples)
+    {
+        if (a - lastAngle < 1e-7) continue;
+        // on a whole gear the last sample is the first again, exactly, so the ring closes
+        const at = whole && a === a1 ? a0 : a;
+        c = Math.cos(at), s = Math.sin(at);
+        // an opening thinner than a hair is closed, so its two walls never lie on top of each other
+        const inner = windows.inner(at), outer = windows.outer(at);
+        r = [AXLE_R, boss, inner, outer - inner < 1e-5 ? inner : outer, step, gearProfileRadius(teeth, at)];
+        if (last)
+        {
+            for (let k = 0; k < 4; ++k)
+            {
+                // front and back faces of a strip
+                const i = stripFrom[k], j = i + 1, z = stripZ[k];
+                quad(last[i]*lastC, last[i]*lastS, z, last[j]*lastC, last[j]*lastS, z, r[j]*c, r[j]*s, z, r[i]*c, r[i]*s, z);
+                quad(r[i]*c, r[i]*s, z0, r[j]*c, r[j]*s, z0, last[j]*lastC, last[j]*lastS, z0, last[i]*lastC, last[i]*lastS, z0);
+            }
+            wall(0, z0, zBoss, true);       // the axle hole
+            wall(1, zWeb, zBoss, false);    // the step down off the boss
+            if (last[3] - last[2] > 1e-9 || r[3] - r[2] > 1e-9)
+                wall(2, z0, zWeb, false), wall(3, z0, zWeb, true); // the two sides of an opening, where it has width
+            wall(4, zWeb, z1, true);        // the step up to the rim
+            wall(5, z0, z1, false);         // the teeth
+        }
+        else if (!whole) cap(c, s, r, false);
+        last = r, lastC = c, lastS = s, lastAngle = a;
+    }
+    if (!whole) cap(lastC, lastS, last, true);
+    return {positions, normals, uvs, indices};
+}
+
 // SIM END
 
 ///////////////////////////////////////////////////////////////////////////////
-// the plate stands upright in the XY plane, its front face at z = 0, and the camera looks at it from +Z
+// THE LOOK - the plate stands upright in the XY plane, its front face at z = 0, and the camera looks at it from +Z
 
-const PLATE_SIZE_X = 24, PLATE_SIZE_Y = 13.5, PLATE_THICK = .3;
+const PLATE_THICK = .3;
 const CAM_FOV = .6;
+const AXLE_CAP = .07;              // how far an axle stands proud of its top gear
+
+// Three metals. A polished metal has almost no color of its own: what you see is the room, tinted. So each metal is
+// a dark base color and its own copy of the room to reflect, painted in its tint.
+const METALS =
+[
+    {name: 'brass', tint: [1, .70, .30], share: .5},
+    {name: 'steel', tint: [.72, .76, .82], share: .28},
+    {name: 'rose',  tint: [1, .56, .40], share: .22},
+];
+const METAL_BASE = .22, METAL_REFLECT = .8, METAL_SPECULAR = .8, METAL_SHINE = 60;
+const BRUSH_DEPTH = .3;           // how strongly the brushed finish leans the surface
+
+// The room the metal reflects: dark, with a few soft lamps behind and around the camera. The gears face the camera,
+// so what their faces show is mostly what is behind it, and it slides across them as the camera drifts.
+const ROOM_LAMPS =
+[
+    {dir: [-.55, .6, .58], size: .32, power: 2.2, color: [1, .96, .9]},   // the big soft key, up and to the left
+    {dir: [.75, .1, .65],  size: .2,  power: 1.2, color: [1, .8, .6]},    // a warm strip from the right
+    {dir: [.1, -.75, .65], size: .25, power: .7,  color: [.6, .75, 1]},   // cool bounce from below
+    {dir: [0, .2, -1],     size: .5,  power: .5,  color: [.7, .8, 1]},    // a dim glow behind the plate, for the rims
+];
+function roomColor(d, tint)
+{
+    let r = .025, g = .027, b = .035;
+    for (const lamp of ROOM_LAMPS)
+    {
+        const [x, y, z] = lamp.dir, length = Math.hypot(x, y, z);
+        const facing = (d.x*x + d.y*y + d.z*z)/length;
+        // a soft edged disc of light: full inside its size, fading out over as much again
+        const k = lamp.power*clamp((facing - (1 - 2*lamp.size))/lamp.size, 0, 1)**2;
+        r += lamp.color[0]*k, g += lamp.color[1]*k, b += lamp.color[2]*k;
+    }
+    return rgb(Math.min(r*tint[0], 4), Math.min(g*tint[1], 4), Math.min(b*tint[2], 4));
+}
+
+let machine, plateObject;
+const lookAt = (k => k && vec3(...k.split(',').map(Number)))(new URLSearchParams(location.search).get('look'));
+const partObjects = [], axleObjects = [];
+const gearMeshCache = new Map;
+
+// an engine mesh from the sim's flat arrays, written straight into the layout the GPU takes
+function meshFromData(data)
+{
+    const {positions, normals, uvs} = data, count = positions.length/3;
+    const floats = new Float32Array(count*RENDER3D_VERTEX_FLOATS), ints = new Uint32Array(floats.buffer);
+    for (let i = 0; i < count; ++i)
+        meshWriteVertex(floats, ints, i*RENDER3D_VERTEX_FLOATS, positions[i*3], positions[i*3+1], positions[i*3+2],
+            normals[i*3], normals[i*3+1], normals[i*3+2], uvs[i*2], uvs[i*2+1], 0xffffffff);
+    return new Mesh().setVertexData(floats, new Uint32Array(data.indices));
+}
+
+// The finish on the metal: fine lines brushed outward from the centre, as a watchmaker's sunray finish. Each line
+// leans the surface a little, so a lamp's reflection breaks into rays that turn with the wheel.
+let brushedMap;
+function buildBrushedMap()
+{
+    const size = 1024, lines = 1500, random = simRandom(11), depth = new Float32Array(lines);
+    for (let i = 0; i < lines; ++i) depth[i] = random();
+    brushedMap = normalMapFromHeight(vec2(size), (x, y) =>
+    {
+        const dx = x - size/2 + .5, dy = y - size/2 + .5, radius = Math.hypot(dx, dy)/(size/2);
+        const k = (Math.atan2(dy, dx)/(2*PI) + .5)*lines, i = Math.floor(k), blend = k - i;
+        const line = depth[i % lines]*(1 - blend) + depth[(i + 1) % lines]*blend;
+        // near the centre the lines crowd closer than a pixel, so they fade out there
+        return .5 + (line - .5)*clamp(radius*4 - .3, 0, 1);
+    }, BRUSH_DEPTH);
+}
+
+// gears of one tooth count and style share a mesh
+function gearMesh(teeth, style)
+{
+    const key = teeth + style;
+    gearMeshCache.has(key) || gearMeshCache.set(key, meshFromData(gearMeshData(teeth, style)));
+    return gearMeshCache.get(key);
+}
+
+function setMetal(object, metal)
+{
+    const [r, g, b] = metal.tint;
+    object.color = rgb(r*METAL_BASE, g*METAL_BASE, b*METAL_BASE);
+    object.specular = METAL_SPECULAR;
+    object.shininess = METAL_SHINE;
+    object.reflectivity = METAL_REFLECT;
+    object.environment = metal.room;
+    object.normalMap = brushedMap;
+}
+
+// which metal a part is cut from: settled by the seed and the part, so a machine always looks the same
+function partMetal(machine, id)
+{
+    let k = simRandom(machine.seed*7919 + id*104729)();
+    for (const metal of METALS)
+        if ((k -= metal.share) < 0) return metal;
+    return METALS[0];
+}
 
 function buildPlate()
 {
-    const plate = new EngineObject3D(vec3(0, 0, -PLATE_THICK/2), buildBox(vec3(PLATE_SIZE_X, PLATE_SIZE_Y, PLATE_THICK)),
-        undefined, rgb(.09,.09,.1));
-    plate.castShadow = false;
-    return plate;
+    plateObject = new EngineObject3D(vec3(0, 0, -PLATE_THICK/2), buildBox(vec3(PLATE_W, PLATE_H, PLATE_THICK)),
+        undefined, rgb(.07,.07,.08));
+    plateObject.castShadow = false;
+    plateObject.specular = .25;
+    plateObject.shininess = 12;
 }
 
-// far enough back that the whole plate fits, whatever shape the window is
+function buildMachineObjects(machine)
+{
+    for (const p of machine.parts)
+    {
+        const o = partObjects[p.id] = new EngineObject3D(vec3(p.x, p.y, layerZ(p.layer)), gearMesh(p.teeth, p.style));
+        setMetal(o, partMetal(machine, p.id));
+    }
+    for (const a of machine.axles)
+    {
+        const height = layerZ(a.topLayer) + GEAR_THICK + AXLE_CAP;
+        const o = axleObjects[a.id] = new EngineObject3D(vec3(a.x, a.y, height/2),
+            buildCylinder(AXLE_R*2*.94, height, 12, true));
+        o.rotation3D = vec3(PI/2, 0, 0); // the builder's cylinder stands on Y, an axle stands on Z
+        setMetal(o, METALS[1]);
+    }
+}
+
+function clearMachineObjects()
+{
+    for (const o of partObjects) o && o.destroy();
+    for (const o of axleObjects) o && o.destroy();
+    partObjects.length = axleObjects.length = 0;
+}
+
+// turn every gear to where the solver says it is
+function updateMachineObjects(t)
+{
+    for (const p of machine.parts)
+    {
+        const o = partObjects[p.id];
+        if (o) o.rotation3D = vec3(0, 0, machineAngle(machine, p.id, t));
+    }
+}
+
+// The camera looks at the plate a little from the side and above, so the layers stand apart, and drifts slowly. It
+// sits far enough back that the whole plate fits, whatever shape the window is.
 function frameCamera()
 {
     const camera = render3D.camera, aspect = mainCanvasSize.x/mainCanvasSize.y;
-    const half = Math.tan(CAM_FOV/2), margin = 1.08;
-    const distance = margin*Math.max(PLATE_SIZE_Y/2/half, PLATE_SIZE_X/2/(half*aspect));
+    const half = Math.tan(CAM_FOV/2), margin = 1.1;
+    const distance = margin*Math.max(PLATE_H/2/half, PLATE_W/2/(half*aspect));
+    const yaw = .16*Math.sin(machineTime*.19) + .1, pitch = .1 + .07*Math.sin(machineTime*.13 + 1);
     camera.fov = CAM_FOV;
-    camera.pos = vec3(0, 0, distance);
-    camera.lookAt(vec3());
+    // ?look=x,y,distance holds the camera on one spot of the plate, for a close look at a mesh
+    const look = lookAt || vec3(0, 0, distance);
+    const target = vec3(lookAt ? look.x : 0, lookAt ? look.y : 0, 0), d = look.z;
+    camera.pos = target.add(vec3(d*Math.sin(yaw)*Math.cos(pitch), d*Math.sin(pitch), d*Math.cos(yaw)*Math.cos(pitch)));
+    camera.lookAt(target);
+}
+
+function buildLights()
+{
+    for (const metal of METALS)
+        metal.room = makeCubeMap(64, d => roomColor(d, metal.tint));
+    // the key light casts the shadows that let one layer read against the next
+    render3D.sunDirection = vec3(-.5, .55, 1);
+    render3D.sunColor = rgb(.5, .47, .42);
+    render3D.ambientColor = rgb(.07,.07,.09);
+    buildBrushedMap();
+    render3D.shadows = true;
+    render3D.shadowMapSize = 4096;
+    render3D.shadowRange = 30;
+    render3D.shadowCenter = vec3(0, 0, 1);
+    render3D.shadowBias = .0008;
+    // two small lamps close in, for glints that travel over the teeth as they turn
+    new Light3D(vec3(-8, 5, 6), 24, rgb(1, .82, .6), 1.3);
+    new Light3D(vec3(9, -4, 4), 15, rgb(.55, .7, 1), .7);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
 function gameInit()
 {
     new Render3DPlugin;
-    render3D.sunDirection = vec3(-.4, .6, 1);
-    render3D.ambientColor = rgb(.25,.25,.28);
+    buildLights();
     buildPlate();
+    // ?seed=7 asks for one machine by number
+    const asked = +new URLSearchParams(location.search).get('seed');
+    machine = generateMachine(asked || (cinematicMode || recordMode ? 1 : 1 + Math.floor(Math.random()*1e6)));
+    buildMachineObjects(machine);
     if (cinematicMode) hudVisible = false;
+    updateMachineObjects(machineTime);
     frameCamera();
 }
 
 function gameUpdate()
 {
     machineTime += slowMo ? 1/300 : 1/60;
+    updateMachineObjects(machineTime);
     frameCamera();
 }
 

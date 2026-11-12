@@ -5,7 +5,7 @@ import {loadBlock, check, done} from './block.mjs';
 
 const sim = loadBlock('SIM');
 const {generateMachine, layerZ, gearPitchR, gearOuterR, LAYER_COUNT, LAYER_GAP, GEAR_THICK, PLATE_W, PLATE_H,
-    PART_CLEARANCE, AXLE_R, DRIVE_SPEED, TOOTH_RATE_MAX, PART_TARGET, TEETH_MIN, TEETH_MAX} = sim;
+    PART_CLEARANCE, AXLE_R, DRIVE_SPEED, TOOTH_RATE_MAX, PART_TARGET, TEETH_MIN, TEETH_MAX, LAYER_TEETH_MAX} = sim;
 
 check(LAYER_COUNT === 4 && PLATE_W === 24 && PLATE_H === 13.5, 'four layers on a 24 by 13.5 plate');
 check(layerZ(1) - layerZ(0) === LAYER_GAP && LAYER_GAP > GEAR_THICK, 'layers stand apart by more than a gear is thick');
@@ -41,6 +41,9 @@ for (let seed = 1; seed <= SEEDS; ++seed)
         if (Math.abs(p.r - gearPitchR(p.teeth)) > 1e-12 || Math.abs(p.outerR - gearOuterR(p.teeth)) > 1e-12)
             fail('radii follow tooth counts', seed);
         if (!STYLES.includes(p.style)) fail('a known style', seed);
+        // the upper layers stay light, so the layers under them show through: no wide wheels, no big blank discs
+        if (p.teeth > LAYER_TEETH_MAX[p.layer]) fail('wheels get smaller toward the front', seed);
+        if (p.layer && p.teeth >= 22 && p.style === 'solid') fail('no big solid wheel hides the layers under it', seed);
         if (!(p.layer >= 0 && p.layer < LAYER_COUNT)) fail('a real layer', seed);
         const axle = axles[p.axle];
         if (!axle || axle.x !== p.x || axle.y !== p.y || axle.topLayer < p.layer) fail('every part stands on its axle', seed);
