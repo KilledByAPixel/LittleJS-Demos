@@ -24,6 +24,74 @@ let machineTime = 0;
 ///////////////////////////////////////////////////////////////////////////////
 // SIM BEGIN - what is true about the machine, plain math only so node can test it
 
+// One tooth size for the whole machine, so any gear can mesh with any other. A gear's pitch circle is where it
+// rolls on its neighbour's: two meshing gears stand exactly the sum of their pitch radii apart.
+const GEAR_MODULE = .1;            // pitch diameter per tooth
+const TEETH_MIN = 12, TEETH_MAX = 72;
+const TOOTH_PRESSURE = 25*Math.PI/180; // the angle the teeth push at: 25 degrees lets a 12 tooth pinion mesh cleanly
+const TOOTH_BASE = Math.cos(TOOTH_PRESSURE);     // base circle over pitch circle, where the involutes start
+const TOOTH_INVOLUTE = Math.tan(TOOTH_PRESSURE) - TOOTH_PRESSURE;
+const TOOTH_BACKLASH = .04;        // each tooth is this fraction of a pitch thinner than its gap, so they never bind
+const TOOTH_UNDERCUT = .35;        // how wide the fillet at the foot of a flank is, as a share of its depth
+
+function gearPitchR(teeth) { return teeth*GEAR_MODULE/2; }
+function gearOuterR(teeth) { return gearPitchR(teeth) + GEAR_MODULE; }
+function gearRootR(teeth)  { return gearPitchR(teeth) - 1.25*GEAR_MODULE; }
+
+// Radius of a gear's outline at an angle in its own frame, a tooth centred on angle 0. The flanks are true
+// involutes, the curve a string traces unwinding from the base circle: it is the shape that keeps two gears turning
+// at an exact ratio with the teeth rolling on each other instead of colliding. A tooth's half width, as an angle,
+// narrows with radius by the involute function tan(p) - p of the pressure angle p at that radius.
+function gearProfileRadius(teeth, a)
+{
+    const pitch = 2*Math.PI/teeth;
+    a = Math.abs(a - Math.round(a/pitch)*pitch);
+    const rp = gearPitchR(teeth), outer = rp + GEAR_MODULE, root = rp - 1.25*GEAR_MODULE, rb = rp*TOOTH_BASE;
+    const halfAtPitch = pitch/4*(1 - TOOTH_BACKLASH) + TOOTH_INVOLUTE;
+    const low = rb > root ? rb : root;
+    let p = Math.acos(rb/outer);
+    if (a <= halfAtPitch - Math.tan(p) + p) return outer;
+    const halfLow = halfAtPitch - (low > rb ? (p = Math.acos(rb/low), Math.tan(p) - p) : 0);
+    if (a >= halfLow)
+    {
+        // under the base circle there is no involute: the flank runs out into the root through a short fillet,
+        // clear of the mating tooth's tip, which stops a quarter module short of the root
+        if (low <= root) return root;
+        const lean = halfLow + TOOTH_UNDERCUT*(low - root)/low;
+        return a >= lean ? root : low - (low - root)*(a - halfLow)/(lean - halfLow);
+    }
+    // on the flank: the radius where the tooth is exactly this wide, found by halving
+    let r0 = low, r1 = outer;
+    for (let k = 0; k < 28; ++k)
+    {
+        const r = (r0 + r1)/2;
+        p = Math.acos(rb/r);
+        halfAtPitch - Math.tan(p) + p > a ? r0 = r : r1 = r;
+    }
+    return (r0 + r1)/2;
+}
+
+// The phase a driven gear needs so its teeth seat in its driver's gaps. alpha is the direction from the driver's
+// centre to the driven gear's. Where the two pitch circles touch, a tooth of one must meet a gap of the other, and
+// that has to hold at every angle, so the driven gear turns back by the tooth ratio as the driver turns on.
+function meshPhase(parentPhase, parentTeeth, childTeeth, alpha)
+{
+    return alpha + Math.PI + Math.PI/childTeeth - (parentPhase - alpha)*parentTeeth/childTeeth;
+}
+
+// a small seeded random stream (mulberry32): the same seed always builds the same machine
+function simRandom(seed)
+{
+    let s = seed >>> 0;
+    return () =>
+    {
+        s = s + 0x6D2B79F5 >>> 0;
+        let t = Math.imul(s ^ s >>> 15, 1 | s);
+        t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+        return ((t ^ t >>> 14) >>> 0)/4294967296;
+    };
+}
+
 // SIM END
 
 ///////////////////////////////////////////////////////////////////////////////
