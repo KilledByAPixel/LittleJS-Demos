@@ -14,7 +14,7 @@ const SEEDS = 300, STYLES = ['solid', 'spokes', 'holes', 'crescent'];
 const wrap = a => a - 2*Math.PI*Math.round(a/(2*Math.PI));
 const fails = {};
 const fail = (label, seed) => (fails[label] ||= []).push(seed);
-let total = 0, allLayers = 0, slowest = 0;
+let total = 0, allLayers = 0, slowest = 0, accentTotal = 0;
 
 for (let seed = 1; seed <= SEEDS; ++seed)
 {
@@ -27,6 +27,7 @@ for (let seed = 1; seed <= SEEDS; ++seed)
     if (parts.length > PART_TARGET) fail('no more than the target', seed);
     if (m.seed !== seed || !m.belts || m.groups.length !== 1) fail('the machine carries its seed, belts and one group', seed);
 
+    let accented = 0;
     const layers = new Set(parts.map(p => p.layer));
     if (layers.size === LAYER_COUNT) ++allLayers;
 
@@ -41,6 +42,11 @@ for (let seed = 1; seed <= SEEDS; ++seed)
         if (Math.abs(p.r - gearPitchR(p.teeth)) > 1e-12 || Math.abs(p.outerR - gearOuterR(p.teeth)) > 1e-12)
             fail('radii follow tooth counts', seed);
         if (!STYLES.includes(p.style)) fail('a known style', seed);
+        // accents: a few wheels are engraved or filled with enamel, never the small pinions
+        if (!['none', 'engraved', 'enamel'].includes(p.accent)) fail('a known accent', seed);
+        if (p.accent !== 'none' && p.teeth < 28) fail('only wheels carry an accent', seed);
+        if (p.accent === 'enamel' ? !(p.tone >= 0 && p.tone < 3 && p.tone % 1 === 0) : p.tone !== 0) fail('enamel comes in three tones', seed);
+        if (p.accent !== 'none') ++accented;
         // the upper layers stay light, so the layers under them show through: no wide wheels, no big blank discs
         if (p.teeth > LAYER_TEETH_MAX[p.layer]) fail('wheels get smaller toward the front', seed);
         if (p.layer && p.teeth >= 22 && p.style === 'solid') fail('no big solid wheel hides the layers under it', seed);
@@ -70,6 +76,9 @@ for (let seed = 1; seed <= SEEDS; ++seed)
         else fail('a known link', seed);
     }
 
+    if (accented > parts.length*.3) fail('accents stay under 30% of a machine', seed);
+    accentTotal += accented;
+
     // nothing touches that should not
     for (const p of parts)
     for (const q of parts)
@@ -94,6 +103,7 @@ for (const label in fails)
     check(false, `${label} (seeds ${fails[label].slice(0, 6).join(', ')}${fails[label].length > 6 ? '...' : ''}, ${fails[label].length} in all)`);
 
 check(JSON.stringify(generateMachine(1).parts) !== JSON.stringify(generateMachine(2).parts), 'different seeds build different machines');
+check(accentTotal/SEEDS >= 4, `a machine has a handful of accented wheels (${(accentTotal/SEEDS).toFixed(1)})`);
 check(total/SEEDS >= 55, `machines average at least 55 parts (${(total/SEEDS).toFixed(1)})`);
 check(allLayers >= SEEDS*.9, `all four layers are used in at least 90% of machines (${allLayers}/${SEEDS})`);
 check(slowest < 200, `the slowest machine took under 200 ms (${slowest} ms)`);

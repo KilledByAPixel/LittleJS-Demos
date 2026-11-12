@@ -148,12 +148,18 @@ function generateMachine(seed, target = PART_TARGET)
         const k = random();
         return teeth < 22 ? 'solid' : k < .5 ? 'spokes' : k < .72 ? 'holes' : k < .88 || layer ? 'crescent' : 'solid';
     };
+    // a few of the wheels are special: engraved with a spiral, or their sunk web filled with coloured enamel
+    const accentFor = teeth =>
+    {
+        const k = random(), tone = Math.floor(random()*3);
+        return teeth < 28 || k > .3 ? {accent: 'none', tone: 0} : k < .13 ? {accent: 'enamel', tone} : {accent: 'engraved', tone: 0};
+    };
     const add = (teeth, x, y, layer, axle, parent, link, alpha, ratio, phase) =>
     {
         if (axle < 0) axle = axles.push({id: axles.length, x, y, topLayer: layer}) - 1;
         else axles[axle].topLayer = layer;
         parts.push({id: parts.length, kind: 'gear', layer, x, y, teeth, r: gearPitchR(teeth), outerR: gearOuterR(teeth),
-            style: styleFor(teeth, layer), axle, parent, link, alpha, ratio, phase, group: 0, alive: true});
+            style: styleFor(teeth, layer), ...accentFor(teeth), axle, parent, link, alpha, ratio, phase, group: 0, alive: true});
     };
     // the fastest a gear may turn sets the most teeth it may have
     const teethLimit = ratio => Math.floor(TOOTH_RATE_MAX*2*Math.PI/(Math.abs(ratio)*DRIVE_SPEED));
@@ -572,9 +578,10 @@ const AXLE_CAP = .07;              // how far an axle stands proud of its top ge
 // a dark base color and its own copy of the room to reflect, painted in its tint.
 const METALS =
 [
-    {name: 'brass', tint: [1, .70, .30], share: .5},
+    {name: 'brass', tint: [1, .66, .26], share: .5},
     {name: 'steel', tint: [.72, .76, .82], share: .28},
     {name: 'rose',  tint: [1, .56, .40], share: .22},
+    {name: 'blued', tint: [.22, .38, 1], share: 0}, // heat blued steel, for the screws only
 ];
 const METAL_BASE = .22, METAL_REFLECT = .8, METAL_SPECULAR = .8, METAL_SHINE = 60;
 const BRUSH_DEPTH = .3;           // how strongly the brushed finish leans the surface
@@ -583,20 +590,21 @@ const BRUSH_DEPTH = .3;           // how strongly the brushed finish leans the s
 // so what their faces show is mostly what is behind it, and it slides across them as the camera drifts.
 const ROOM_LAMPS =
 [
-    {dir: [-.55, .6, .58], size: .32, power: 2.2, color: [1, .96, .9]},   // the big soft key, up and to the left
-    {dir: [.75, .1, .65],  size: .2,  power: 1.2, color: [1, .8, .6]},    // a warm strip from the right
-    {dir: [.1, -.75, .65], size: .25, power: .7,  color: [.6, .75, 1]},   // cool bounce from below
-    {dir: [0, .2, -1],     size: .5,  power: .5,  color: [.7, .8, 1]},    // a dim glow behind the plate, for the rims
+    {dir: [-.22, .2, .96],  radius: .4,  power: 1.1, color: [1, .95, .86]},  // the key, a soft box up and to the left
+    {dir: [-.3, .27, .92],  radius: .1,  power: 1.3, color: [1, .97, .92]},  // its hot middle, where metal flares
+    {dir: [.42, -.1, .9],   radius: .28, power: .75, color: [1, .78, .55]},  // a warm lamp to the right
+    {dir: [-.05, -.42, .9], radius: .28, power: .55, color: [.55, .72, 1]},  // cool bounce from below
+    {dir: [0, .2, -1],      radius: .9,  power: .4,  color: [.7, .8, 1]},    // a dim glow behind the plate, for the rims
 ];
 function roomColor(d, tint)
 {
-    let r = .025, g = .027, b = .035;
+    let r = .04, g = .042, b = .052;
     for (const lamp of ROOM_LAMPS)
     {
         const [x, y, z] = lamp.dir, length = Math.hypot(x, y, z);
-        const facing = (d.x*x + d.y*y + d.z*z)/length;
-        // a soft edged disc of light: full inside its size, fading out over as much again
-        const k = lamp.power*clamp((facing - (1 - 2*lamp.size))/lamp.size, 0, 1)**2;
+        const angle = Math.acos(clamp((d.x*x + d.y*y + d.z*z)/length, -1, 1));
+        // a soft edged disc of light: full at its middle, fading all the way out to 170% of its radius
+        const k = lamp.power*smoothStep(clamp((lamp.radius*1.7 - angle)/(lamp.radius*1.5), 0, 1));
         r += lamp.color[0]*k, g += lamp.color[1]*k, b += lamp.color[2]*k;
     }
     return rgb(Math.min(r*tint[0], 4), Math.min(g*tint[1], 4), Math.min(b*tint[2], 4));
@@ -663,13 +671,139 @@ function partMetal(machine, id)
     return METALS[0];
 }
 
+///////////////////////////////////////////////////////////////////////////////
+// ACCENTS - the small things that make it a watch: jewels, blued screws, a finished plate, engraving and enamel
+
+const ENAMEL_TONES = [[.02, .09, .42], [.40, .03, .06], [.02, .27, .14]]; // deep blue, oxblood, green
+const INLAY_LIFT = .004;           // enamel sits a hair above the web it fills, so the two never fight for a pixel
+const JEWEL_SIZE = .2;
+const SCREW_SIZE = .3, SCREW_INSET = .32;
+const PLATE_BLEED = 14;            // how far the plate runs on past the part the gears stand on
+let snailedMap, perlageMap, jewelMesh, screwMesh, slotMesh;
+const inlayMeshCache = new Map;
+
+function buildAccents()
+{
+    // Engraving: a fine spiral cut into the face, the finish watchmakers call snailing. On a turning wheel the
+    // light runs along the spiral's arms.
+    const size = 1024;
+    snailedMap = normalMapFromHeight(vec2(size), (x, y) =>
+    {
+        const dx = x - size/2 + .5, dy = y - size/2 + .5, radius = Math.hypot(dx, dy)/(size/2);
+        return .5 + .5*Math.sin(radius*150 + Math.atan2(dy, dx)*9)*clamp(radius*5 - .4, 0, 1);
+    }, .5);
+
+    // The plate's finish: perlage, rows of small overlapping circles ground into the metal, each brushed round its
+    // own centre. Every row is half a circle along from the one before, and each circle overlaps its neighbours
+    // like a fish scale, so a point belongs to the last circle laid over it.
+    const tile = 256, across = 4, spacing = tile/across, reach = spacing*.72;
+    perlageMap = normalMapFromHeight(vec2(tile), (x, y) =>
+    {
+        let height = .5, order = -1;
+        for (let row = -1; row <= across; ++row)
+        for (let column = -1; column <= across; ++column)
+        {
+            const cx = (column + (row & 1 ? .5 : 0) + .5)*spacing, cy = (row + .5)*spacing, d = Math.hypot(x - cx, y - cy);
+            // rows repeat every two, so the tile's edges match: order is taken on the wrapped row and column
+            const rank = ((row + across) % across)*across + (column + across) % across;
+            if (d < reach && rank > order)
+                order = rank, height = .5 + .5*Math.sin(d/reach*18)*(1 - .5*d/reach);
+        }
+        return height;
+    }, .35);
+
+    jewelMesh = buildSphere(1, 16, 8, true);
+    screwMesh = buildCylinder(1, 1, 20, true);
+    slotMesh = buildBox(vec3(1, 1, 1));
+}
+
+// a ruby: deep red that glows a little of itself, with a hard bright highlight
+function setJewel(object)
+{
+    object.color = rgb(.55, .02, .07);
+    object.emissive = .3;
+    object.specular = 1;
+    object.shininess = 150;
+    object.reflectivity = .3;
+    object.environment = METALS[1].room;
+    object.castShadow = false;
+}
+
+// The upright plate everything stands on: dark metal with its perlage finish, and blued screws round its edge,
+// each with its slot turned its own way.
 function buildPlate()
 {
-    plateObject = new EngineObject3D(vec3(0, 0, -PLATE_THICK/2), buildBox(vec3(PLATE_W, PLATE_H, PLATE_THICK)),
-        undefined, rgb(.07,.07,.08));
-    plateObject.castShadow = false;
-    plateObject.specular = .25;
-    plateObject.shininess = 12;
+    // the plate runs on well past the gears, so the window is filled with it however the camera drifts
+    const fw = PLATE_W/2 + PLATE_BLEED, fh = PLATE_H/2 + PLATE_BLEED, repeat = 1.7; // world units per tile of the finish
+    const face = plateObject = new EngineObject3D(vec3(), new Mesh().addQuad(vec3(-fw, -fh, 0), vec3(fw, -fh, 0),
+        vec3(fw, fh, 0), vec3(-fw, fh, 0), WHITE, [vec2(0, 0), vec2(2*fw/repeat, 0), vec2(2*fw/repeat, 2*fh/repeat), vec2(0, 2*fh/repeat)]));
+    const w = PLATE_W/2, h = PLATE_H/2;
+    face.color = rgb(.06,.06,.072);
+    face.castShadow = false;
+    face.specular = .5;
+    face.shininess = 30;
+    face.reflectivity = .13;
+    face.environment = METALS[1].room;
+    face.normalMap = perlageMap;
+
+    const random = simRandom(99), blued = METALS.find(metal => metal.name === 'blued');
+    const x = w - SCREW_INSET, y = h - SCREW_INSET;
+    for (const [sx, sy] of [[-x, -y], [x, -y], [x, y], [-x, y], [0, y], [0, -y], [-x/2, y], [x/2, y], [-x/2, -y], [x/2, -y]])
+    {
+        const screw = new EngineObject3D(vec3(sx, sy, .035), screwMesh);
+        screw.rotation3D = vec3(PI/2, 0, 0);
+        screw.scale3D = vec3(SCREW_SIZE, .07, SCREW_SIZE);
+        setMetal(screw, blued);
+        screw.normalMap = undefined;
+        const slot = new EngineObject3D(vec3(sx, sy, .0705), slotMesh, undefined, rgb(.01,.01,.02));
+        slot.rotation3D = vec3(0, 0, random()*PI);
+        slot.scale3D = vec3(SCREW_SIZE*.92, SCREW_SIZE*.14, .004);
+        slot.castShadow = false;
+    }
+}
+
+// The enamel that fills a wheel's sunk web: the web's own front face lifted a hair, as a mesh of its own, so it can
+// have a color and a gloss the metal round it does not.
+function inlayData(data)
+{
+    const webZ = GEAR_THICK*GEAR_WEB, out = {positions: [], normals: [], uvs: [], indices: []};
+    const {positions, normals, uvs} = data;
+    for (let i = 0; i < positions.length/3; i += 4) // the sim makes its meshes four corners at a time
+    {
+        if (normals[i*3+2] < .5 || Math.abs(positions[i*3+2] - webZ) > 1e-6) continue;
+        const base = out.positions.length/3;
+        for (let k = i; k < i + 4; ++k)
+        {
+            out.positions.push(positions[k*3], positions[k*3+1], webZ + INLAY_LIFT);
+            out.normals.push(0, 0, 1);
+            out.uvs.push(uvs[k*2], uvs[k*2+1]);
+        }
+        out.indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    }
+    return out;
+}
+
+function addInlay(object, mesh, tone)
+{
+    const [r, g, b] = ENAMEL_TONES[tone], inlay = new EngineObject3D(vec3(), mesh, undefined, rgb(r, g, b));
+    inlay.emissive = .25;
+    inlay.specular = 1;
+    inlay.shininess = 200;
+    inlay.reflectivity = .18;
+    inlay.environment = METALS[1].room;
+    inlay.castShadow = false;
+    object.addChild(inlay);
+    return inlay;
+}
+
+// dress a gear's object with whatever its part carries
+function addAccent(object, p)
+{
+    if (p.accent === 'engraved') object.normalMap = snailedMap, object.normalScale = 1;
+    if (p.accent !== 'enamel') return;
+    const key = p.teeth + p.style;
+    inlayMeshCache.has(key) || inlayMeshCache.set(key, meshFromData(inlayData(gearMeshData(p.teeth, p.style))));
+    addInlay(object, inlayMeshCache.get(key), p.tone);
 }
 
 const axleMeshCache = [];
@@ -686,6 +820,7 @@ function ensurePartObject(machine, p)
     if (partObjects[p.id]) return partObjects[p.id];
     const o = partObjects[p.id] = new EngineObject3D(vec3(p.x, p.y, layerZ(p.layer)), gearMesh(p.teeth, p.style));
     setMetal(o, partMetal(machine, p.id));
+    addAccent(o, p);
     if (!axleObjects[p.axle])
     {
         const a = machine.axles[p.axle], height = layerZ(a.topLayer) + GEAR_THICK + AXLE_CAP;
@@ -694,6 +829,10 @@ function ensurePartObject(machine, p)
         axle.rideWith = p.id;               // it comes in with this part
         axle.restZ = height/2;
         setMetal(axle, METALS[1]);
+        // a ruby on the end of the axle; the axle's own frame has Y along its length
+        const jewel = axle.addChild(new EngineObject3D(vec3(0, height/2, 0), jewelMesh));
+        jewel.scale3D = vec3(JEWEL_SIZE, JEWEL_SIZE*.55, JEWEL_SIZE);
+        setJewel(jewel);
     }
     return o;
 }
@@ -789,8 +928,9 @@ function rerollMachine(seed)
 function evictGearMeshes()
 {
     const used = new Set(machine.parts.map(p => p.teeth + p.style));
-    for (const [key, mesh] of gearMeshCache)
-        if (!used.has(key)) mesh.dispose(), gearMeshCache.delete(key);
+    for (const cache of [gearMeshCache, inlayMeshCache])
+        for (const [key, mesh] of cache)
+            if (!used.has(key)) mesh.dispose(), cache.delete(key);
     meshEvictAt = Infinity;
 }
 
@@ -818,11 +958,15 @@ function shatterPart(id)
         if (sector.big)
         {
             // a piece of the gear itself, cut along the sector's edges, starting exactly where it was
-            const mesh = meshFromData(gearMeshData(p.teeth, p.style, sector.a0, sector.a1, sector.rMin));
+            const data = gearMeshData(p.teeth, p.style, sector.a0, sector.a1, sector.rMin), mesh = meshFromData(data);
             const o = new EngineObject3D(vec3(p.x, p.y, z), mesh);
             o.rotation3D = vec3(0, 0, angle);
             setMetal(o, metal);
-            shards.push({o, mesh, vx: sector.vx, vy: sector.vy, vz: sector.vz, spin: sector.spin, life: 6});
+            if (p.accent === 'engraved') o.normalMap = snailedMap;
+            // an enamelled wheel's pieces keep their enamel
+            const inlay = p.accent === 'enamel' && meshFromData(inlayData(data));
+            inlay && addInlay(o, inlay, p.tone);
+            shards.push({o, mesh, inlay, vx: sector.vx, vy: sector.vy, vz: sector.vz, spin: sector.spin, life: 6});
         }
         // dust along the break: specks of the same metal, which fly only where nothing is in front of them
         for (let k = 0; k < DUST_PER_SECTOR; ++k)
@@ -868,6 +1012,7 @@ function updateShards(dt)
         {
             o.destroy();
             shard.mesh && shard.mesh.dispose();
+            shard.inlay && shard.inlay.dispose();
             shards.splice(i, 1);
         }
     }
@@ -877,7 +1022,7 @@ function updateShards(dt)
 
 function clearShards()
 {
-    for (const shard of shards) shard.o.destroy(), shard.mesh && shard.mesh.dispose();
+    for (const shard of shards) shard.o.destroy(), shard.mesh && shard.mesh.dispose(), shard.inlay && shard.inlay.dispose();
     shards.length = 0;
 }
 
@@ -989,6 +1134,7 @@ function gameInit()
 {
     new Render3DPlugin;
     buildLights();
+    buildAccents();
     buildPlate();
     // ?seed=7 asks for one machine by number
     const asked = +new URLSearchParams(location.search).get('seed');
