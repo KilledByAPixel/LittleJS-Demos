@@ -202,6 +202,61 @@ function generateMachine(seed, target = PART_TARGET)
     return machine;
 }
 
+// Every part's angle is its ratio times how far the drive has turned, plus its phase, so the machine is exact at any
+// time with nothing stepped or accumulated. Parts belong to a group that says how far "the drive" has turned for
+// them: group 0 is the live machine, and each branch cut loose by a break gets a group of its own that starts where
+// the live one was and coasts to a stop. A branch shares one group, so its gears stay in step while they slow.
+const WIND_DOWN = 1.2;             // seconds, the time constant of a cut branch slowing
+
+function groupAngle(machine, group, t)
+{
+    const g = machine.groups[group];
+    return group ? g.a0 + DRIVE_SPEED*g.tau*(1 - Math.exp(-Math.max(t - g.t0, 0)/g.tau)) : DRIVE_SPEED*t;
+}
+function groupSpeed(machine, group, t)
+{
+    const g = machine.groups[group];
+    return group ? DRIVE_SPEED*Math.exp(-Math.max(t - g.t0, 0)/g.tau) : DRIVE_SPEED;
+}
+function machineAngle(machine, id, t)
+{
+    const p = machine.parts[id];
+    return p.ratio*groupAngle(machine, p.group, t) + p.phase;
+}
+function machineSpeed(machine, id, t)
+{
+    const p = machine.parts[id];
+    return p.ratio*groupSpeed(machine, p.group, t);
+}
+
+// every living part driven through this one; parents are always built before their children, so one pass finds them
+function machineSubtree(machine, id)
+{
+    const under = new Set([id]), out = [];
+    for (const p of machine.parts)
+        if (under.has(p.parent))
+            under.add(p.id), p.alive && out.push(p.id);
+    return out;
+}
+
+// Break a part. It is gone, and what it drove is cut loose to wind down: those parts move to a new group that takes
+// over from the old one's angle at this instant, so nothing jumps. A part already coasting in a cut branch keeps
+// the group it has. Returns the ids that are left without a drive.
+function machineBreak(machine, id, t)
+{
+    const p = machine.parts[id];
+    if (!p || !p.alive) return [];
+    p.alive = false;
+    const cut = machineSubtree(machine, id);
+    if (!p.group && cut.length)
+    {
+        const group = machine.groups.push({a0: groupAngle(machine, 0, t), t0: t, tau: WIND_DOWN}) - 1;
+        for (const k of cut)
+            if (!machine.parts[k].group) machine.parts[k].group = group;
+    }
+    return cut;
+}
+
 // SIM END
 
 ///////////////////////////////////////////////////////////////////////////////
