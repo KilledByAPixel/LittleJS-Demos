@@ -877,7 +877,88 @@ function forkMeshData()
     return {positions, normals, uvs, indices};
 }
 
+// The gear the film breaks: one with nothing in front of it, whose loss stops a fair share of the machine, between a
+// quarter and 45% of it, so the break is seen and so is what it costs. Of those the biggest, marked down for
+// standing near the plate's edge, where half the picture would be bare plate. A machine with no such gear gives the
+// one whose share comes nearest a third.
+function cinematicBreakTarget(machine)
+{
+    let best = -1, bestSize = -Infinity, nearest = -1, nearestMiss = Infinity;
+    for (const p of machine.parts)
+    {
+        if (!p.alive || p.kind !== 'gear' || p.parent === -1) continue;
+        const share = machineSubtree(machine, p.id).length/machine.parts.length, miss = Math.abs(share - .34);
+        if (miss < nearestMiss) nearest = p.id, nearestMiss = miss;
+        const size = p.outerR - .5*Math.max(Math.abs(p.x) - 6, 0) - .8*Math.max(Math.abs(p.y) - 3, 0);
+        if (share >= .25 && share <= .45 && !machineCoveredAt(machine, p.x, p.y, p.layer) && size > bestSize)
+            best = p.id, bestSize = size;
+    }
+    return best >= 0 ? best : nearest;
+}
+
 // SIM END
+
+///////////////////////////////////////////////////////////////////////////////
+// CINE BEGIN - the 30 second film, plain math only so node can test it
+//
+// It opens close on the first machine's escapement, the heartbeat, and drifts across the movement. It swings low to
+// one side so the layers stand apart in depth, and comes to rest on one gear, which shatters: a third of the machine
+// winds down while the rest runs on. Then the machine is cleared away and a second one builds itself outward from its
+// drive while the camera follows the spread, and pulls back to show the whole of it for the end card.
+
+const CINE_LENGTH = 30, CINE_END_CARD = 27;
+const CINE_SEED_A = 68, CINE_SEED_B = 10; // picked by eye: a big wheel to break in the middle of one, the other handsome whole
+const CINE_BREAK_AT = 13;          // the gear shatters
+const CINE_REROLL_AT = 17;         // the first machine starts to leave
+const CINE_ASSEMBLE = 6;           // seconds the second one takes to build
+
+// The places the camera's path is hung on, taken from the two machines: the first one's escapement and the gear that
+// will break, the middle of the first parts of the second one to arrive, and how far back shows the whole plate.
+function cineAnchors(first, second, whole)
+{
+    const fork = first.parts.find(p => p.kind === 'fork') || first.parts[0];
+    const target = first.parts[cinematicBreakTarget(first)], early = second.parts.slice(0, 18);
+    let dx = 0, dy = 0;
+    for (const p of early) dx += p.x/early.length, dy += p.y/early.length;
+    return {ex: fork.x, ey: fork.y, kx: target.x, ky: target.y, dx, dy, whole};
+}
+
+// Where the camera is and what it looks at, at a time: {x, y, z, tx, ty, tz}. A smooth curve through a handful of
+// places, each given as the point looked at and where the camera stands from it.
+function cineCameraAt(t, anchors)
+{
+    const {ex, ey, kx, ky, dx, dy, whole} = anchors;
+    // time, target x and y, then the camera's offset from the target
+    const keys =
+    [
+        [0,    ex, ey,                 -1.6, -1.0, 5.2],
+        [4.5,  ex*.5, ey*.5,           .4, .6, 8],
+        [8.5,  kx*.4, ky*.4,           2, -1, 10],
+        [11,   kx, ky,                 -3.6, -2.3, 5.6],
+        [13,   kx, ky,                 -1.8, -1.2, 6.6],
+        [16.8, kx*.5, ky*.5,           -.6, -.4, 12],
+        [18.6, dx, dy,                 1, .5, 11],
+        [21.5, dx*.4, dy*.4,           -.6, .2, 15],
+        [24,   0, 0,                   1.5, .8, 18],
+        [27.5, 0, 0,                   2.4, 1.9, whole],
+        [30,   0, 0,                   3, 2.3, whole + .8],
+    ];
+    let k = 1;
+    while (k < keys.length - 1 && keys[k][0] < t) ++k;
+    // a Catmull-Rom curve between keys k-1 and k, which passes through every key without stopping at it
+    const p0 = keys[Math.max(k - 2, 0)], p1 = keys[k - 1], p2 = keys[k], p3 = keys[Math.min(k + 1, keys.length - 1)];
+    const u = Math.min(Math.max((t - p1[0])/(p2[0] - p1[0]), 0), 1);
+    const curve = i =>
+    {
+        // slopes by the time between keys, so unevenly spaced keys do not make the camera lurch
+        const m1 = (p2[i] - p0[i])/(p2[0] - p0[0] || 1)*(p2[0] - p1[0]), m2 = (p3[i] - p1[i])/(p3[0] - p1[0] || 1)*(p2[0] - p1[0]);
+        const u2 = u*u, u3 = u2*u;
+        return (2*u3 - 3*u2 + 1)*p1[i] + (u3 - 2*u2 + u)*m1 + (-2*u3 + 3*u2)*p2[i] + (u3 - u2)*m2;
+    };
+    const tx = curve(1), ty = curve(2);
+    return {x: tx + curve(3), y: ty + curve(4), z: .6 + Math.max(curve(5), 4), tx, ty, tz: .6};
+}
+// CINE END
 
 ///////////////////////////////////////////////////////////////////////////////
 // THE LOOK - the plate stands upright in the XY plane, its front face at z = 0, and the camera looks at it from +Z
@@ -905,12 +986,14 @@ const ROOM_LAMPS =
     {dir: [-.22, .2, .96],  radius: .4,  power: 1.1, color: [1, .95, .86]},  // the key, a soft box up and to the left
     {dir: [-.3, .27, .92],  radius: .1,  power: 1.3, color: [1, .97, .92]},  // its hot middle, where metal flares
     {dir: [.42, -.1, .9],   radius: .28, power: .75, color: [1, .78, .55]},  // a warm lamp to the right
-    {dir: [-.05, -.42, .9], radius: .28, power: .55, color: [.55, .72, 1]},  // cool bounce from below
+    {dir: [-.12, -.4, .9],  radius: .34, power: .75, color: [.6, .74, 1]},   // cool bounce from below
+    {dir: [.55, .5, .67],   radius: .5,  power: .6,  color: [1, .86, .7]},   // a wide soft wall of light up to the right,
+                                                                             // for when the camera looks from low on the left
     {dir: [0, .2, -1],      radius: .9,  power: .4,  color: [.7, .8, 1]},    // a dim glow behind the plate, for the rims
 ];
 function roomColor(d, tint)
 {
-    let r = .04, g = .042, b = .052;
+    let r = .055, g = .057, b = .068;
     for (const lamp of ROOM_LAMPS)
     {
         const [x, y, z] = lamp.dir, length = Math.hypot(x, y, z);
@@ -1256,7 +1339,7 @@ const LEAVE_SPREAD = .45;          // seconds over which the old machine's parts
 const LEAVE_SPEED = 16;            // how fast they come off toward the camera before they fall
 let rerollBusyUntil = -1, meshEvictAt = Infinity;
 
-function rerollMachine(seed)
+function rerollMachine(seed, assembleTime = ASSEMBLE_TIME)
 {
     const random = simRandom(seed*17 + 3);
     let wait = DISMANTLE_TIME;
@@ -1298,7 +1381,7 @@ function rerollMachine(seed)
     }
     machine = generateMachine(seed);
     // the first part appears only once the old machine is well clear in front of the plate
-    const born = assemblySchedule(machine, machineTime + wait + DROP_TIME, ASSEMBLE_TIME);
+    const born = assemblySchedule(machine, machineTime + wait + DROP_TIME, assembleTime);
     for (const p of machine.parts) p.bornAt = born[p.id];
     rerollBusyUntil = meshEvictAt = born[born.length - 1];
 }
@@ -1513,6 +1596,7 @@ function clickGear()
 const FREE_CAM_SPEED = 6, FREE_CAM_FAST = 20, FREE_CAM_TURN = .004;
 const freeCamPos = vec3(), freeLook = {yaw: 0, pitch: 0};
 let camFocus = 20; // how far the camera is from what it looks at, for the depth of field
+let cineData, cineStep = 0; // the film's anchors, and how far through its script it is
 
 function frameCamera()
 {
@@ -1530,6 +1614,16 @@ function frameCamera()
     }
     const half = Math.tan(CAM_FOV/2), margin = .97;
     const distance = margin*Math.max(PLATE_H/2/half, PLATE_W/2/(half*aspect));
+    if (cinematicMode)
+    {
+        // the film's own path; its last shot is as far back as shows the whole plate in this window
+        cineData.whole = distance;
+        const c = cineCameraAt(machineTime, cineData), target = vec3(c.tx, c.ty, c.tz);
+        camera.pos = vec3(c.x, c.y, c.z);
+        camera.lookAt(target);
+        camFocus = camera.pos.distance(target);
+        return;
+    }
     const yaw = .16*Math.sin(machineTime*.19) + .1, pitch = .1 + .07*Math.sin(machineTime*.13 + 1);
     // ?look=x,y,distance holds the camera on one spot of the plate, for a close look at a mesh
     const look = lookAt || vec3(0, 0, distance);
@@ -1579,7 +1673,7 @@ function updatePost()
 {
     // the sharp part is deeper the farther back the camera is, as with a real lens
     postProcess.values.focus = camFocus;
-    postProcess.values.focusRange = camFocus*.22;
+    postProcess.values.focusRange = camFocus*.3;
 }
 
 function buildLights()
@@ -1614,7 +1708,8 @@ function gameInit()
     buildPlate();
     // ?seed=7 asks for one machine by number
     const asked = +new URLSearchParams(location.search).get('seed');
-    machine = generateMachine(asked || (cinematicMode || recordMode ? 1 : 1 + Math.floor(Math.random()*1e6)));
+    machine = generateMachine(asked || (cinematicMode ? CINE_SEED_A : recordMode ? 1 : 1 + Math.floor(Math.random()*1e6)));
+    if (cinematicMode) cineData = cineAnchors(machine, generateMachine(CINE_SEED_B), 21);
     buildMachineObjects(machine);
     buildPost();
     titleStart = .3;
@@ -1637,6 +1732,12 @@ function gameUpdate()
         // a new machine: right click, R, or a tap with two fingers
         if (mouseWasPressed(2) || keyWasPressed('KeyR') || twoFingerTap)
             rerollMachine(1 + Math.floor(Math.random()*1e6));
+    }
+    else
+    {
+        // the film's two events, each once, at its time
+        if (cineStep === 0 && machineTime >= CINE_BREAK_AT) ++cineStep, shatterPart(cinematicBreakTarget(machine));
+        if (cineStep === 1 && machineTime >= CINE_REROLL_AT) ++cineStep, rerollMachine(CINE_SEED_B, CINE_ASSEMBLE);
     }
     twoFingerTap = false;
     machineTime += dt;
@@ -1662,6 +1763,10 @@ function gameRenderPost()
     const titleAge = time - titleStart;
     if (titleAge > 0 && titleAge < 6)
         drawCard(Math.min(titleAge, 1, (6 - titleAge)/2), 'Clockwork', 'a machine of gears in LittleJS');
+
+    // the film's end card fades in and holds to the last frame
+    if (cinematicMode && machineTime > CINE_END_CARD)
+        drawCard(Math.min(machineTime - CINE_END_CARD, 1), 'LittleJS', 'The tiny fast JavaScript game engine');
 
     if (!hudVisible) return;
     const size = Math.round(mainCanvasSize.y/40), y = mainCanvasSize.y - size*1.4;
