@@ -221,15 +221,17 @@ function groupSpeed(machine, group, t)
     const g = machine.groups[group];
     return group ? DRIVE_SPEED*Math.exp(-Math.max(t - g.t0, 0)/g.tau) : DRIVE_SPEED;
 }
+// A part being set in place (see assemblySchedule) holds still on its way in, at the angle it will need, and starts
+// turning a moment before it lands: from then on it is exactly where it would have been had it always been there.
 function machineAngle(machine, id, t)
 {
-    const p = machine.parts[id];
-    return p.ratio*groupAngle(machine, p.group, t) + p.phase;
+    const p = machine.parts[id], from = p.bornAt - SEAT_LEAD;
+    return p.ratio*groupAngle(machine, p.group, t < from ? from : t) + p.phase;
 }
 function machineSpeed(machine, id, t)
 {
     const p = machine.parts[id];
-    return p.ratio*groupSpeed(machine, p.group, t);
+    return t < p.bornAt - SEAT_LEAD ? 0 : p.ratio*groupSpeed(machine, p.group, t);
 }
 
 // every living part driven through this one; parents are always built before their children, so one pass finds them
@@ -529,6 +531,34 @@ function shatterPlan(machine, id, seed, angle = 0)
     return plan;
 }
 
+// A new machine builds itself. Its parts are set in place one after another in the order the generator made them,
+// which is an order in which each can come straight in from the front past everything already there, and in which
+// a part always follows the one that drives it. So the machine grows outward from its drive, and motion with it.
+const DISMANTLE_TIME = 1;          // seconds for the old machine to clear the plate
+const ASSEMBLE_TIME = 5;           // seconds for the new one to build
+const DROP_TIME = .35;             // seconds a part takes to come in
+const DROP_HEIGHT = 7;             // how far in front of its place it starts
+const SEAT_LEAD = DROP_TIME*.25;   // how long before landing it starts to turn, while still clear above the teeth
+
+// the time each part lands: the drive at the start, the rest spread evenly after it
+function assemblySchedule(machine, start, duration)
+{
+    const count = machine.parts.length, born = new Float64Array(count);
+    for (let i = 0; i < count; ++i) born[i] = start + duration*i/Math.max(count - 1, 1);
+    return born;
+}
+
+// How far in front of its place a part is at a time: 0 once it has landed, Infinity before its drop begins. It
+// comes in fast and lands with a click instead of floating down, and it is still well above the teeth it will mesh
+// with at the moment it starts to turn in step with them.
+function partDropOffset(machine, id, t)
+{
+    const born = machine.parts[id].bornAt;
+    if (!(t < born)) return 0;
+    const u = (born - t)/DROP_TIME;
+    return u > 1 ? Infinity : DROP_HEIGHT*u*(.4 + .6*u);
+}
+
 // SIM END
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -642,21 +672,35 @@ function buildPlate()
     plateObject.shininess = 12;
 }
 
+const axleMeshCache = [];
+function axleMesh(topLayer)
+{
+    const height = layerZ(topLayer) + GEAR_THICK + AXLE_CAP;
+    return axleMeshCache[topLayer] ||= buildCylinder(AXLE_R*2*.94, height, 12, true);
+}
+
+// A part's object, and its axle's with the first part to stand on it, are made when the part is about to come into
+// view, so a new machine's meshes are built a few at a time while it assembles instead of all in one long frame.
+function ensurePartObject(machine, p)
+{
+    if (partObjects[p.id]) return partObjects[p.id];
+    const o = partObjects[p.id] = new EngineObject3D(vec3(p.x, p.y, layerZ(p.layer)), gearMesh(p.teeth, p.style));
+    setMetal(o, partMetal(machine, p.id));
+    if (!axleObjects[p.axle])
+    {
+        const a = machine.axles[p.axle], height = layerZ(a.topLayer) + GEAR_THICK + AXLE_CAP;
+        const axle = axleObjects[a.id] = new EngineObject3D(vec3(a.x, a.y, height/2), axleMesh(a.topLayer));
+        axle.rotation3D = vec3(PI/2, 0, 0); // the builder's cylinder stands on Y, an axle stands on Z
+        axle.rideWith = p.id;               // it comes in with this part
+        axle.restZ = height/2;
+        setMetal(axle, METALS[1]);
+    }
+    return o;
+}
+
 function buildMachineObjects(machine)
 {
-    for (const p of machine.parts)
-    {
-        const o = partObjects[p.id] = new EngineObject3D(vec3(p.x, p.y, layerZ(p.layer)), gearMesh(p.teeth, p.style));
-        setMetal(o, partMetal(machine, p.id));
-    }
-    for (const a of machine.axles)
-    {
-        const height = layerZ(a.topLayer) + GEAR_THICK + AXLE_CAP;
-        const o = axleObjects[a.id] = new EngineObject3D(vec3(a.x, a.y, height/2),
-            buildCylinder(AXLE_R*2*.94, height, 12, true));
-        o.rotation3D = vec3(PI/2, 0, 0); // the builder's cylinder stands on Y, an axle stands on Z
-        setMetal(o, METALS[1]);
-    }
+    for (const p of machine.parts) ensurePartObject(machine, p);
 }
 
 function clearMachineObjects()
@@ -666,18 +710,92 @@ function clearMachineObjects()
     partObjects.length = axleObjects.length = 0;
 }
 
-// turn every gear to where the solver says it is
+// Put every gear where the solver says it is: turned to its angle, and, while the machine is assembling, as far in
+// front of its place as it still has to come. A part swells from nothing as it starts its way in.
 function updateMachineObjects(t)
 {
     for (const p of machine.parts)
     {
-        const o = partObjects[p.id];
-        if (o) o.rotation3D = vec3(0, 0, machineAngle(machine, p.id, t));
+        if (!p.alive) continue;
+        const offset = partDropOffset(machine, p.id, t);
+        if (offset === Infinity) continue;
+        const o = ensurePartObject(machine, p);
+        o.pos3D = vec3(p.x, p.y, layerZ(p.layer) + offset);
+        o.rotation3D = vec3(0, 0, machineAngle(machine, p.id, t));
+        if (offset || o.scale3D.x !== 1)
+        {
+            const k = clamp((1 - (p.bornAt - t)/DROP_TIME)*2.5, 0, 1);
+            o.scale3D = vec3(offset ? k*k*(3 - 2*k) : 1);
+        }
+    }
+    for (const axle of axleObjects)
+    {
+        if (!axle || axle.rideWith === undefined) continue;
+        const offset = partDropOffset(machine, axle.rideWith, t), p = machine.parts[axle.rideWith];
+        const k = offset ? clamp((1 - (p.bornAt - t)/DROP_TIME)*2.5, 0, 1) : 1;
+        axle.pos3D = vec3(axle.pos3D.x, axle.pos3D.y, axle.restZ + offset);
+        axle.scale3D = vec3(k*k*(3 - 2*k));
+        if (!offset) axle.rideWith = undefined; // it has landed and stays put, whatever happens to the part
     }
 }
 
 ///////////////////////////////////////////////////////////////////////////////
-// SHATTER - a clicked gear breaks into the pieces the sim planned for it
+// A NEW MACHINE - the old one clears the plate, the new one builds itself on it
+
+const LEAVE_SPREAD = .45;          // seconds over which the old machine's parts start to leave, the front ones first
+const LEAVE_SPEED = 16;            // how fast they come off toward the camera before they fall
+let rerollBusyUntil = -1, meshEvictAt = Infinity;
+
+function rerollMachine(seed)
+{
+    const random = simRandom(seed*17 + 3);
+    let wait = DISMANTLE_TIME;
+    if (machineTime < rerollBusyUntil)
+    {
+        // asked again while still at it: sweep the plate at once and start over
+        clearShards();
+        clearMachineObjects();
+        wait = .1;
+    }
+    else
+    {
+        // Every part still standing lifts off toward the camera, the last built first, then tumbles and falls. That
+        // is the order they came in by turned round, so each has a clear way out. An axle goes with the lowest
+        // part on it.
+        const count = machine.parts.length, lowest = [];
+        const leave = (o, id) =>
+        {
+            if (!o) return;
+            const a = random()*2*PI, out = .5 + 1.5*random();
+            shards.push({o, vx: out*Math.cos(a), vy: out*Math.sin(a) + 2, vz: LEAVE_SPEED*(.85 + .3*random()),
+                spin: [random()*6 - 3, random()*6 - 3, random()*4 - 2], delay: LEAVE_SPREAD*(1 - id/count), life: 5});
+        };
+        for (const p of machine.parts)
+        {
+            if (lowest[p.axle] === undefined) lowest[p.axle] = p.id;
+            leave(partObjects[p.id], p.id);
+        }
+        for (const a of machine.axles) leave(axleObjects[a.id], lowest[a.id]);
+        partObjects.length = axleObjects.length = 0;
+    }
+    machine = generateMachine(seed);
+    // the first part appears only once the old machine is well clear in front of the plate
+    const born = assemblySchedule(machine, machineTime + wait + DROP_TIME, ASSEMBLE_TIME);
+    for (const p of machine.parts) p.bornAt = born[p.id];
+    rerollBusyUntil = meshEvictAt = born[born.length - 1];
+}
+
+// once a new machine has finished building, the gear meshes only the old one used are let go
+function evictGearMeshes()
+{
+    const used = new Set(machine.parts.map(p => p.teeth + p.style));
+    for (const [key, mesh] of gearMeshCache)
+        if (!used.has(key)) mesh.dispose(), gearMeshCache.delete(key);
+    meshEvictAt = Infinity;
+}
+
+///////////////////////////////////////////////////////////////////////////////
+//SHATTER - a clicked gear breaks into the pieces the sim planned for it
 
 const SHARD_GRAVITY = 24;
 const SHARD_CLEAR_Z = layerZ(LAYER_COUNT - 1) + GEAR_THICK + .45; // in front of every layer: free to tumble and fall
@@ -734,6 +852,7 @@ function updateShards(dt)
     for (let i = shards.length; i--;)
     {
         const shard = shards[i], o = shard.o, pos = o.pos3D, clear = pos.z >= SHARD_CLEAR_Z || !shard.vz;
+        if (shard.delay > 0) { shard.delay -= dt; continue; } // a part of the old machine waiting its turn to leave
         if (clear)
         {
             shard.vy -= SHARD_GRAVITY*dt;
@@ -825,10 +944,18 @@ function gameInit()
 function gameUpdate()
 {
     const dt = slowMo ? 1/300 : 1/60;
-    if (mouseWasPressed(0) && !freeCam && !cinematicMode) clickGear();
+    if (!cinematicMode)
+    {
+        if (mouseWasPressed(0) && !freeCam) clickGear();
+        // a new machine: right click, R, or a tap with two fingers
+        if (mouseWasPressed(2) || keyWasPressed('KeyR') || twoFingerTap)
+            rerollMachine(1 + Math.floor(Math.random()*1e6));
+    }
+    twoFingerTap = false;
     machineTime += dt;
     updateMachineObjects(machineTime);
     updateShards(dt);
+    if (machineTime > meshEvictAt) evictGearMeshes();
     frameCamera();
 }
 
@@ -844,6 +971,10 @@ function gameRenderPost()
 }
 
 ///////////////////////////////////////////////////////////////////////////////
+// a second finger going down is a tap with two fingers, which asks for a new machine
+let twoFingerTap = false;
+addEventListener('touchstart', e => { if (e.touches.length === 2) twoFingerTap = true; });
+
 let recordReady = false;
 // tools/capture.mjs prints simTime with each shot
 Object.defineProperty(window, 'simTime', {get: () => machineTime});
