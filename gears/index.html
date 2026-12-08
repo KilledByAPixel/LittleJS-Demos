@@ -934,7 +934,7 @@ function machineCoveredAt(machine, x, y, layer, exceptAxle = -1)
         if (q.alive && q.layer > layer && q.axle !== exceptAxle && Math.hypot(q.x - x, q.y - y) < q.outerR)
             return true;
     for (const b of machine.belts)
-        if (b.layer > layer && machine.parts[b.from].alive && machine.parts[b.to].alive &&
+        if (b.layer > layer && !b.snapped && machine.parts[b.from].alive && machine.parts[b.to].alive &&
             segmentDistance(x, y, b.x1, b.y1, b.x2, b.y2) < b.reach)
             return true;
     return false;
@@ -1237,7 +1237,8 @@ function machinePickAny(machine, ox, oy, oz, dx, dy, dz, t = Infinity)
     // a bare peg: the ray passes within reach of its top, or of its side on the way down
     for (const a of machine.axles)
     {
-        if (a.popped || machine.parts.some(p => p.axle === a.id && p.alive && !(p.bornAt > t))) continue;
+        const on = machine.parts.filter(p => p.axle === a.id);
+        if (a.popped || on.some(p => p.alive) || !on.some(p => !(p.bornAt > t))) continue;
         const top = axleTop(a);
         for (let z = top; z > 0; z -= .08)
         {
@@ -1251,7 +1252,7 @@ function machinePickAny(machine, ox, oy, oz, dx, dy, dz, t = Infinity)
     for (let i = 0; i < machine.belts.length; ++i)
     {
         const b = machine.belts[i], z = layerZ(b.layer) + GEAR_THICK, distance = at(z);
-        if (distance >= best.distance || !machine.parts[b.from].alive || !machine.parts[b.to].alive) continue;
+        if (distance >= best.distance || b.snapped || !machine.parts[b.from].alive || !machine.parts[b.to].alive || machine.parts[b.to].bornAt > t) continue;
         const x = ox + dx*distance, y = oy + dy*distance;
         if (segmentDistance(x, y, b.x1, b.y1, b.x2, b.y2) < b.reach &&
             Math.hypot(x - b.x1, y - b.y1) > machine.parts[b.from].outerR && Math.hypot(x - b.x2, y - b.y2) > machine.parts[b.to].outerR)
@@ -2099,7 +2100,17 @@ function buildPlate()
     plateObject.normalMap = plateNormalTexture;
     plateObject.normalScale = 1;
 
-    const random = simRandom(99), x = w - SCREW_INSET, y = h - SCREW_INSET;
+    applyThemeLighting(currentTheme);
+    makeScrews();
+    startPlateBake(machine ? machine.seed : 1, currentTheme, true);
+}
+
+// the screws round the plate's edge, each with its slot turned its own way; made again for every machine, so any
+// that were knocked out come back
+function makeScrews()
+{
+    for (const screw of plateScrews) screw.slot && screw.slot.destroy(), screw.destroy();
+    const w = PLATE_W/2, h = PLATE_H/2, random = simRandom(99), x = w - SCREW_INSET, y = h - SCREW_INSET;
     plateScrews.length = 0;
     for (const [sx, sy] of [[-x, -y], [x, -y], [x, y], [-x, y], [0, y], [0, -y], [-x/2, y], [x/2, y], [-x/2, -y], [x/2, -y]])
     {
@@ -2114,8 +2125,6 @@ function buildPlate()
         slot.castShadow = false;
         screw.slot = slot;
     }
-    applyThemeLighting(currentTheme);
-    startPlateBake(machine ? machine.seed : 1, currentTheme, true);
 }
 
 // a region's colour: the theme's plate tone, leaned toward one of its enamel colours, kept deep and quiet so the
@@ -2479,6 +2488,7 @@ function rerollMachine(seed, assembleTime = ASSEMBLE_TIME, forceTheme = -1)
     }
     currentThemeIndex = forceTheme >= 0 ? forceTheme % THEMES.length : pickThemeForSeed(seed, currentThemeIndex);
     applyThemeLighting(THEMES[currentThemeIndex]);
+    makeScrews();
     startPlateBake(seed, THEMES[currentThemeIndex]);
     machine = generateMachine(seed);
     // the first part appears only once the old machine is well clear in front of the plate
@@ -2547,7 +2557,7 @@ function updateBelts(t)
     for (let i = 0; i < machine.belts.length; ++i)
     {
         const b = machine.belts[i], p1 = machine.parts[b.from], p2 = machine.parts[b.to];
-        if (!p1.alive || !p2.alive) continue;
+        if (!p1.alive || !p2.alive || b.snapped) continue;
         const offset = partDropOffset(machine, p2.id, t);
         if (offset === Infinity) continue;
         const {band, studs, path, spacing} = ensureBeltObject(machine, i);
@@ -2596,13 +2606,15 @@ function shatterPart(id)
 {
     const p = machine.parts[id];
     if (!p || !p.alive || !partObjects[id]) return;
-    if (p.link === 'escapement' || p.kind === 'planet' || p.kind === 'carrier') return popEscapementPart(id);
+    if (p.link === 'escapement' || p.kind === 'planet') return popEscapementPart(id);
     if (p.setOf >= 0)
     {
         const members = machine.parts.filter(q => q.setOf === p.setOf && q.alive && q.id !== p.setOf);
         const order = q => q.kind === 'carrier' ? 0 : q.kind === 'planet' ? 1 : 2;
         members.sort((a, b) => order(a) - order(b));
-        for (const q of members) q.kind === 'ringGear' ? shatterOne(q.id) : popEscapementPart(q.id);
+        for (const q of members)
+            q.kind === 'ringGear' ? (partObjects[q.id] ? shatterOne(q.id) : machineBreak(machine, q.id, machineTime)) :
+                popEscapementPart(q.id, q.kind === 'carrier' ? 16 : 13);
         return shatterOne(p.setOf);
     }
     return shatterOne(id);
@@ -2612,7 +2624,8 @@ function shatterPart(id)
 function shatterOne(id)
 {
     const p = machine.parts[id];
-    if (!p || !p.alive || !partObjects[id]) return;
+    if (!p || !p.alive) return;
+    if (!partObjects[id]) return machineBreak(machine, id, machineTime);
     const angle = machineAngle(machine, id, machineTime), metal = partMetal(machine, id);
     const plan = shatterPlan(machine, id, machine.seed, angle), random = simRandom(machine.seed*13 + id);
     machineBreak(machine, id, machineTime);
@@ -2732,7 +2745,7 @@ const plateRings = [];
 function launch(o, random, speed = 9, extra = {})
 {
     const a = random()*2*PI, out = .6 + 1.4*random();
-    shards.push({o, vx: out*Math.cos(a), vy: out*Math.sin(a) + 1.5, vz: speed*(.8 + .4*random()),
+    shards.push({o, vx: out*Math.cos(a), vy: out*Math.sin(a) + 1.5, vz: extra.exact ? speed : speed*(.8 + .4*random()),
         spin: [random()*10 - 5, random()*10 - 5, random()*8 - 4], life: 4, ...extra});
 }
 
@@ -2757,14 +2770,22 @@ function spawnSparks(x, y, z, count, color = rgb(1, .62, .22))
 function shake(amount) { if (!cinematicMode) shakeAmount = Math.max(shakeAmount, amount); }
 
 // the fork or the balance wheel comes off whole: an escapement is never covered, so it has a clear way out
-function popEscapementPart(id)
+function popEscapementPart(id, speed = 8)
 {
     const p = machine.parts[id], o = partObjects[id];
-    if (!p || !p.alive || !o) return;
+    if (!p || !p.alive) return;
+    // a part that has not arrived yet is broken where it is, so it never drops in
+    if (!o) return machineBreak(machine, id, machineTime);
+    // the balance wheel lies over the fork's tail: it goes first and faster, so the fork never passes through it
+    if (p.kind === 'fork')
+    {
+        const balance = machine.parts.find(q => q.kind === 'balance' && q.parent === p.parent && q.alive);
+        balance && popEscapementPart(balance.id, 11);
+    }
     machineBreak(machine, id, machineTime);
     partObjects[id] = undefined;
     const random = simRandom(machine.seed*41 + id);
-    launch(o, random, 8);
+    launch(o, random, speed, {exact: true});
     // the hairspring springs loose: it flies off on its own, opening out as it goes
     if (o.spring) launch(o.spring, random, 11, {grow: 2.2}), o.spring = undefined;
     const at = partPosition(machine, p, machineTime);
@@ -2780,7 +2801,13 @@ function popPeg(id)
     if (!a || a.popped) return;
     a.popped = true;
     axleObjects[id] = undefined;
-    if (o) launch(o, simRandom(machine.seed*43 + id), 10);
+    const random = simRandom(machine.seed*43 + id);
+    if (o && machineCoveredAt(machine, a.x, a.y, a.topLayer))
+    {
+        o.destroy();
+        for (let k = 0; k < 12; ++k) spawnDust(currentTheme.materials[1 % currentTheme.materials.length], a.x, a.y, axleTop(a)*random(), a.topLayer, random()*2*PI, random);
+    }
+    else if (o) launch(o, random, 10);
     spawnSparks(a.x, a.y, .05, 8);
     flash(a.x, a.y, .8, .5);
 }
@@ -2832,14 +2859,14 @@ function updatePlateRings(dt)
 function pokeAt(screenPos)
 {
     const ray = render3D.screenToRay(screenPos), o = ray.origin, d = ray.direction;
-    // the screws first: they sit on the plate, round its edge, where nothing else does
-    if (d.z < 0)
+    const hit = machinePickAny(machine, o.x, o.y, o.z, d.x, d.y, d.z, machineTime);
+    // a screw sits on the plate: it answers a click that reaches the plate there, so never one meant for a gear
+    if (hit.kind === 'plate')
     {
         const distance = (.07 - o.z)/d.z, x = o.x + d.x*distance, y = o.y + d.y*distance;
         const screw = plateScrews.find(s => Math.hypot(s.pos3D.x - x, s.pos3D.y - y) < SCREW_SIZE*.6);
-        if (screw) return popScrew(screw);
+        if (screw && !machineCoveredAt(machine, screw.pos3D.x, screw.pos3D.y, -1)) return popScrew(screw);
     }
-    const hit = machinePickAny(machine, o.x, o.y, o.z, d.x, d.y, d.z, machineTime);
     if (hit.kind === 'part')
     {
         const p = machine.parts[hit.id];

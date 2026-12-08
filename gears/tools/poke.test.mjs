@@ -2,11 +2,11 @@
 // bare plate. And everything an escapement is made of can be broken.
 import {loadBlock, check, done} from './block.mjs';
 
-const {segmentDistance, generateMachine, machinePickAny, machineBreak, machineAngle, axleTop, layerZ, GEAR_THICK} = loadBlock('SIM');
+const {machineCoveredAt, segmentDistance, generateMachine, machinePickAny, machineBreak, machineAngle, axleTop, layerZ, GEAR_THICK} = loadBlock('SIM');
 
 const fails = {};
 const fail = (label, seed) => (fails[label] ||= []).push(seed);
-let pegs = 0, bands = 0, escapes = 0;
+let pegs = 0, bands = 0, escapes = 0, snapped = 0;
 for (let seed = 1; seed <= 30; ++seed)
 {
     const m = generateMachine(seed);
@@ -48,6 +48,29 @@ for (let seed = 1; seed <= 30; ++seed)
         if (!front) { ++bands; if (hit.kind !== 'band') fail('a band is picked where nothing is in front of it', seed); }
     }
 
+    // a snapped band is gone: it no longer stands in front of anything or answers a click
+    for (const b of m.belts)
+    {
+        const mx = (b.x1 + b.x2)/2, my = (b.y1 + b.y2)/2;
+        if (machinePickAny(m, mx, my, 50, 0, 0, -1).kind !== 'band') continue;
+        b.snapped = true;
+        if (machinePickAny(m, mx, my, 50, 0, 0, -1).kind === 'band') fail('a snapped band is not picked', seed);
+        if (machineCoveredAt(m, mx, my, b.layer - 1) && !m.parts.some(q => q.alive && q.layer >= b.layer && Math.hypot(q.x - mx, q.y - my) < q.outerR))
+            fail('a snapped band covers nothing', seed);
+        ++snapped;
+    }
+
+    // while a machine assembles, what has not arrived answers no click: no band, and no peg for an axle whose
+    // gears are still on their way
+    {
+        const late = generateMachine(seed);
+        for (const p of late.parts) p.bornAt = 100 + p.id;
+        for (const b of late.belts)
+            if (machinePickAny(late, (b.x1 + b.x2)/2, (b.y1 + b.y2)/2, 50, 0, 0, -1, 99).kind === 'band') fail('an unborn band is not picked', seed);
+        for (const a of late.axles)
+            if (machinePickAny(late, a.x, a.y, 50, 0, 0, -1, 99).kind === 'peg') fail('an axle whose parts are still coming is no peg', seed);
+    }
+
     // the escapement: fork and balance break; with the fork gone the balance comes to rest
     const fork = m.parts.find(q => q.kind === 'fork'), balance = m.parts.find(q => q.kind === 'balance');
     if (fork)
@@ -61,6 +84,7 @@ for (let seed = 1; seed <= 30; ++seed)
 }
 for (const label in fails)
     check(false, `${label} (seeds ${fails[label].slice(0, 6).join(', ')}, ${fails[label].length} in all)`);
+check(snapped > 5, `bands snapped (${snapped})`);
 check(pegs > 10 && bands > 5 && escapes > 20, `the cases come up: pegs ${pegs}, bands ${bands}, escapements ${escapes}`);
 
 done('poke');
