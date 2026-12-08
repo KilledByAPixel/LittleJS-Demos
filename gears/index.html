@@ -1114,6 +1114,15 @@ function forkMeshData()
 // one whose share comes nearest a third.
 function cinematicBreakTarget(machine)
 {
+    // a motor first, if one stops a fair share and stands clear
+    let motor = -1, motorShare = 0;
+    for (const p of machine.parts)
+    {
+        if (!p.motor || !p.alive || machineCoveredAt(machine, p.x, p.y, p.layer)) continue;
+        const share = (machineSubtree(machine, p.id).length + 1)/machine.parts.length;
+        if (share >= .25 && share <= .55 && share > motorShare) motor = p.id, motorShare = share;
+    }
+    if (motor >= 0) return motor;
     let best = -1, bestSize = -Infinity, nearest = -1, nearestMiss = Infinity;
     for (const p of machine.parts)
     {
@@ -1389,52 +1398,68 @@ function carrierMeshData(N, reach, a0 = 0, a1 = 2*Math.PI, rMin = 0)
     }, [GEAR_THICK*.6 + GEAR_BOSS, GEAR_THICK*.6, GEAR_THICK*.6, GEAR_THICK*.6], .5/reach, a0, a1, rMin);
 }
 
+// The gears the film bursts after its break: three of what that break stopped, with nothing in front of them,
+// nearest it first
+function cinematicChain(machine, id)
+{
+    const p = machine.parts[id];
+    return machineSubtree(machine, id).map(k => machine.parts[k])
+        .filter(q => q.kind === 'gear' && q.setOf === undefined && !machineCoveredAt(machine, q.x, q.y, q.layer) && q.outerR > .6)
+        .sort((a, b) => Math.hypot(a.x - p.x, a.y - p.y) - Math.hypot(b.x - p.x, b.y - p.y))
+        .slice(0, 3).map(q => q.id);
+}
+
 // SIM END
 
 ///////////////////////////////////////////////////////////////////////////////
 // CINE BEGIN - the 30 second film, plain math only so node can test it
 //
-// It opens close on the first machine's escapement, the heartbeat, and drifts across the movement. It swings low to
-// one side so the layers stand apart in depth, and comes to rest on one gear, which shatters: a third of the machine
-// winds down while the rest runs on. Then the machine is cleared away and a second one builds itself outward from its
-// drive while the camera follows the spread, and pulls back to show the whole of it for the end card.
+// It opens close on the first machine's planetary set, planets rolling round inside their ring, and drifts back
+// across the movement. It settles on one of the motors, which shatters: its whole section winds down while the other
+// sections run on. Three more of its stopped gears burst one after another. Then the machine is cleared away and a
+// second one, in another theme altogether, builds itself outward from its motors while the camera follows the spread,
+// and pulls back to show the whole of it for the end card.
 
 const CINE_LENGTH = 30, CINE_END_CARD = 27;
-const CINE_SEED_A = 11, CINE_SEED_B = 12; // picked by eye: a big wheel to break in the middle of one, the other handsome whole
-const CINE_BREAK_AT = 13;          // the gear shatters
-const CINE_REROLL_AT = 17;         // the first machine starts to leave
+const CINE_SEED_A = 11, CINE_SEED_B = 12; // picked by eye from stills
+const CINE_THEME_A = 'blackgold', CINE_THEME_B = 'anodized';
+const CINE_BREAK_AT = 11.5;        // the motor shatters
+const CINE_CHAIN = [13.6, 14.3, 15];  // three of its stopped gears burst
+const CINE_REROLL_AT = 17.5;       // the first machine starts to leave
 const CINE_ASSEMBLE = 6;           // seconds the second one takes to build
 
-// The places the camera's path is hung on, taken from the two machines: the first one's escapement and the gear that
-// will break, the middle of the first parts of the second one to arrive, and how far back shows the whole plate.
+// The places the camera's path is hung on, taken from the two machines: the first one's planetary set (or its
+// escapement, or its first part), the motor that will break and the middle of the gears that burst after it, the
+// middle of the first parts of the second machine to arrive, and how far back shows the whole plate.
 function cineAnchors(first, second, whole)
 {
-    const fork = first.parts.find(p => p.kind === 'fork') || first.parts[0];
-    const target = first.parts[cinematicBreakTarget(first)], early = second.parts.slice(0, 18);
-    let dx = 0, dy = 0;
+    const star = first.parts.find(p => p.kind === 'ringGear') || first.parts.find(p => p.kind === 'fork') || first.parts[0];
+    const target = first.parts[cinematicBreakTarget(first)], chain = cinematicChain(first, target.id), early = second.parts.slice(0, 18);
+    let dx = 0, dy = 0, cx = 0, cy = 0;
     for (const p of early) dx += p.x/early.length, dy += p.y/early.length;
-    return {ex: fork.x, ey: fork.y, kx: target.x, ky: target.y, dx, dy, whole};
+    for (const id of chain) cx += first.parts[id].x/chain.length, cy += first.parts[id].y/chain.length;
+    return {ex: star.x, ey: star.y, kx: target.x, ky: target.y, cx: chain.length ? cx : target.x, cy: chain.length ? cy : target.y, dx, dy, whole};
 }
 
 // Where the camera is and what it looks at, at a time: {x, y, z, tx, ty, tz}. A smooth curve through a handful of
 // places, each given as the point looked at and where the camera stands from it.
 function cineCameraAt(t, anchors)
 {
-    const {ex, ey, kx, ky, dx, dy, whole} = anchors;
+    const {ex, ey, kx, ky, cx, cy, dx, dy, whole} = anchors;
     // time, target x and y, then the camera's offset from the target
     const keys =
     [
-        [0,    ex, ey,                 -1.6, -1.0, 5.2],
-        [4.5,  ex*.5, ey*.5,           .4, .6, 8],
-        [8.5,  kx*.4, ky*.4,           2, -1, 10],
-        [11,   kx, ky,                 -3.6, -2.3, 5.6],
-        [13,   kx, ky,                 -1.8, -1.2, 6.6],
-        [16.8, kx*.5, ky*.5,           -.6, -.4, 12],
-        [18.6, dx, dy,                 1, .5, 11],
-        [21.5, dx*.4, dy*.4,           -.6, .2, 15],
-        [24,   0, 0,                   1.5, .8, 18],
-        [27.5, 0, 0,                   2.4, 1.9, whole],
-        [30,   0, 0,                   3, 2.3, whole + .8],
+        [0,    ex, ey,                    -1.2, -.8, 6],
+        [4,    ex, ey,                    .8, .4, 7.4],
+        [8,    (ex + kx)/2, (ey + ky)/2,  1.4, -.6, 12],
+        [11.5, kx, ky,                    -2, -1.3, 8.5],
+        [14,   (kx + cx)/2, (ky + cy)/2,  -1.2, -.8, 10],
+        [16.8, cx*.5, cy*.5,              -.4, -.3, 13],
+        [18.8, dx, dy,                    1, .5, 11],
+        [21.5, dx*.4, dy*.4,              -.6, .2, 15],
+        [24,   0, 0,                      1.5, .8, 18],
+        [27.5, 0, 0,                      2.4, 1.9, whole],
+        [30,   0, 0,                      3, 2.3, whole + .8],
     ];
     let k = 1;
     while (k < keys.length - 1 && keys[k][0] < t) ++k;
@@ -2981,7 +3006,7 @@ function gameInit()
     // ?seed=7 asks for one machine by number, ?theme=anodized or 0..7 selects a palette
     const asked = +new URLSearchParams(location.search).get('seed');
     const seed = asked || (cinematicMode ? CINE_SEED_A : recordMode ? 1 : 1 + Math.floor(Math.random()*1e6));
-    currentThemeIndex = pickThemeForSeed(seed, -1);
+    currentThemeIndex = cinematicMode ? THEMES.findIndex(theme => theme.id === CINE_THEME_A) : pickThemeForSeed(seed, -1);
     currentTheme = THEMES[currentThemeIndex];
     machine = generateMachine(seed);
     buildPlate();
@@ -3016,8 +3041,12 @@ function gameUpdate()
     else
     {
         // the film's two events, each once, at its time
-        if (cineStep === 0 && machineTime >= CINE_BREAK_AT) ++cineStep, shatterPart(cinematicBreakTarget(machine));
-        if (cineStep === 1 && machineTime >= CINE_REROLL_AT) ++cineStep, rerollMachine(CINE_SEED_B, CINE_ASSEMBLE);
+        if (cineStep === 0 && machineTime >= CINE_BREAK_AT)
+            ++cineStep, cineData.chain = cinematicChain(machine, cinematicBreakTarget(machine)), shatterPart(cinematicBreakTarget(machine));
+        for (let k = 0; k < CINE_CHAIN.length; ++k)
+            if (cineStep === 1 + k && machineTime >= CINE_CHAIN[k]) ++cineStep, cineData.chain[k] !== undefined && shatterPart(cineData.chain[k]);
+        if (cineStep === 1 + CINE_CHAIN.length && machineTime >= CINE_REROLL_AT)
+            ++cineStep, rerollMachine(CINE_SEED_B, CINE_ASSEMBLE, THEMES.findIndex(theme => theme.id === CINE_THEME_B));
     }
     twoFingerTap = false;
     machineTime += dt;

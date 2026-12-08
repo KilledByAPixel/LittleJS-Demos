@@ -3,20 +3,26 @@
 import {loadBlock, check, done} from './block.mjs';
 
 const sim = loadBlock('SIM');
-const {generateMachine, cinematicBreakTarget, machineSubtree, machineCoveredAt, machineBreak, machineAngle, assemblySchedule,
+const {cinematicChain, generateMachine, cinematicBreakTarget, machineSubtree, machineCoveredAt, machineBreak, machineAngle, assemblySchedule,
     layerZ, LAYER_COUNT, DISMANTLE_TIME, DROP_TIME} = sim;
-const {cineCameraAt, cineAnchors, CINE_LENGTH, CINE_SEED_A, CINE_SEED_B, CINE_BREAK_AT, CINE_REROLL_AT, CINE_ASSEMBLE, CINE_END_CARD}
+const {cineCameraAt, cineAnchors, CINE_LENGTH, CINE_SEED_A, CINE_SEED_B, CINE_BREAK_AT, CINE_CHAIN, CINE_REROLL_AT, CINE_ASSEMBLE, CINE_END_CARD,
+    CINE_THEME_A, CINE_THEME_B}
     = loadBlock('CINE', sim);
 
-check(CINE_LENGTH === 30 && CINE_BREAK_AT === 13 && CINE_REROLL_AT === 17 && CINE_ASSEMBLE === 6, '30 seconds: a break at 13, a new machine from 17, built over 6');
+check(CINE_LENGTH === 30 && CINE_BREAK_AT < CINE_CHAIN[0] && CINE_CHAIN[2] < CINE_REROLL_AT && CINE_ASSEMBLE === 6, '30 seconds: a break, a chain of three, then a new machine built over 6');
+check(CINE_THEME_A !== CINE_THEME_B, 'the two machines are in two different themes');
 check(CINE_REROLL_AT + DISMANTLE_TIME + DROP_TIME + CINE_ASSEMBLE < CINE_END_CARD, 'the new machine is whole before the end card');
 
 const a = generateMachine(CINE_SEED_A), b = generateMachine(CINE_SEED_B);
-check(a.parts.some(p => p.kind === 'escape') && b.parts.some(p => p.kind === 'escape'), 'both machines have a heartbeat');
+const target = cinematicBreakTarget(a), part = a.parts[target];
+check(a.parts.some(p => p.kind === 'ringGear'), 'the film opens on a planetary set');
+check(part && part.motor, 'the film breaks a motor');
+const chain = cinematicChain(a, target);
+check(chain.length === 3 && chain.every(id => machineSubtree(a, target).includes(id) && !machineCoveredAt(a, a.parts[id].x, a.parts[id].y, a.parts[id].layer)),
+    'three gears the motor drove, with nothing in front of them, burst after it');
 check(a.belts.length > 0 || b.belts.length > 0, 'a belt is in the film');
 
 // the break
-const target = cinematicBreakTarget(a), part = a.parts[target];
 check(part && part.alive && part.kind === 'gear', 'the break target is a gear');
 const share = (machineSubtree(a, target).length + 1)/a.parts.length;
 check(share >= .25 && share <= .55, `breaking it stops between a quarter and 55% of the machine (${(share*100).toFixed(0)}%)`);
