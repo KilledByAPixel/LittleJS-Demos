@@ -521,22 +521,20 @@ function gearWindows(teeth, style, root = gearRootR(teeth))
 // A wheel as triangles: flat arrays of positions, normals, uvs and indices, the wheel lying in XY with its back face
 // at z = 0. Asked for part of the turn only, it gives that sector as a closed piece of its own, for the shatter.
 //
-// The wheel is walked round by angle. At each sample angle radiiAt gives six radii, which bound four strips of
-// metal with an opening between the second and third: the axle hole, the edge of the hub's boss, the inner and outer
-// edge of whatever is cut out there, a step, and the outline. heights says how high each strip stands. Between two
-// samples that makes four strips of face, front and back, and a wall wherever two neighbours differ in height: on
-// the hole, the outline, round an opening, and at the steps. Every vertex of one sample is shared with the next, so
-// the surface is closed, and where an opening has no width its walls vanish into the face.
+// Each sample angle builds a 9-point cross-section profile [r, z] from the axle hole out to the outline, with 45-degree
+// machined chamfers (anglage) at the boss step, the rim step, and the outer tooth/rim lip so light catches every edge.
+// Every vertex of one sample is shared with the next, so the surface is watertight for whole wheels and shatter sectors.
 //
 // rMin cuts the middle out of a piece: a shard of a wheel that had a pinion in front of it keeps only the metal
-// outside the pinion's reach. Everything inside that radius is drawn in to it, and the cut gets a wall.
+// outside the pinion's reach. Everything inside that radius is clipped cleanly to rMin with a closed cut wall.
 function ringMeshData(samples, radiiAt, heights, uvScale, a0, a1, rMin)
 {
-    const whole = a1 - a0 > 2*Math.PI - 1e-9, z0 = 0, stripFrom = [0, 1, 3, 4];
+    const whole = a1 - a0 > 2*Math.PI - 1e-9, z0 = 0;
+    // 7 solid strips in the 9-point profile: (0-1) boss flat, (1-2) boss bevel, (2-3) inner web,
+    // [3-4 opening], (4-5) outer web, (5-6) rim bevel, (6-7) rim flat, (7-8) outer lip chamfer
+    const STRIPS = [0, 1, 2, 4, 5, 6, 7];
     samples = samples.slice().sort((a, b) => a - b);
     const positions = [], normals = [], uvs = [], indices = [];
-    // four corners in order round the quad, wound counter clockwise seen from outside; a quad with no area is
-    // skipped, and one with two corners together is a triangle
     const quad = (ax, ay, az, bx, by, bz, cx, cy, cz, dx, dy, dz) =>
     {
         const ux = cx - ax, uy = cy - ay, uz = cz - az, vx = dx - bx, vy = dy - by, vz = dz - bz;
@@ -551,75 +549,131 @@ function ringMeshData(samples, radiiAt, heights, uvScale, a0, a1, rMin)
             cx*uvScale + .5, cy*uvScale + .5, dx*uvScale + .5, dy*uvScale + .5);
         indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
     };
-    let last, lastC = 0, lastS = 0, lastAngle = -1e9, c = 0, s = 0, r;
-    // a wall standing on the curve at ring k between the last sample and this one, between two heights. It faces
-    // away from the axle when the metal inside it is the taller, toward it when the metal outside is
-    const wall = (k, inside, outside) =>
+    const [h0, h1, h2, h3] = heights;
+    // build the 9-point [r, z] front profile at one sample angle, with anglage chamfers and optional rMin clip
+    const profileAt = at =>
     {
-        if (inside === outside) return;
-        const px = last[k]*lastC, py = last[k]*lastS, x = r[k]*c, y = r[k]*s;
-        inside > outside ? quad(px, py, outside, x, y, outside, x, y, inside, px, py, inside) :
-                           quad(x, y, inside, px, py, inside, px, py, outside, x, y, outside);
-    };
-    // The radial edge of a sector, the cut face. Each strip's face runs from the back up to its own height. Where a
-    // strip is taller than a neighbour it touches, its face has a corner at the neighbour's height on that side, so
-    // the two meet edge to edge with the step's wall between them. The face is a fan of triangles from a corner on
-    // the side that has no such extra corner.
-    const cap = (cc, ss, rr, flip) =>
-    {
-        for (let k = 0; k < 4; ++k)
+        const raw = radiiAt(at);
+        const r0 = raw[0], r1 = raw[1], r2 = raw[2], r3 = raw[3] - raw[2] < 1e-5 ? raw[2] : raw[3], r4 = raw[4], r5 = raw[5];
+        // boss bevel: 45 deg slope from (r1Top, h0) down to (r1, h1)
+        const b1 = h0 !== h1 ? Math.min(Math.abs(h0 - h1)*.65, Math.max(0, (r1 - r0)*.38)) : 0;
+        const r1Top = r1 - b1;
+        // rim bevel: 45 deg slope from (r4, h2) up/down to (r4Top, h3); tiny width on downward drops avoids T-junctions
+        const b4 = h3 > h2 ? Math.min((h3 - h2)*.55, Math.max(0, (r5 - r4)*.28)) :
+                   h3 < h2 ? Math.min(.006, Math.max(0, (r5 - r4)*.2)) : 0;
+        const r4Top = r4 + b4;
+        // outer tooth/rim top chamfer: catches specular light along every tooth flank and tip
+        const b5 = h3 > .04 ? Math.min(.015, Math.max(0, (r5 - r4Top)*.32)) : 0;
+        const p = [
+            [r0, h0], [r1Top, h0], [r1, h1], [r2, h1],
+            [r3, h2], [r4, h2], [r4Top, h3], [r5 - b5, h3], [r5, h3 - b5]
+        ];
+        if (rMin)
         {
-            const i = stripFrom[k], a = rr[i], b = rr[i + 1], h = heights[k];
-            // a neighbour only counts when it touches: the two middle strips do not when the opening is between them
-            const touches = j => j >= 0 && j < 4 && (j + k !== 3 || rr[3] - rr[2] <= 1e-9);
-            const lowIn = touches(k - 1) && heights[k - 1] < h ? heights[k - 1] : h;
-            const lowOut = touches(k + 1) && heights[k + 1] < h ? heights[k + 1] : h;
-            // corners as radius, height, going round; the fan starts at the bottom corner of the plain side
-            const p = lowIn < h ? [b, z0, b, lowOut, b, h, a, h, a, lowIn, a, z0] : [a, z0, b, z0, b, lowOut, b, h, a, h];
-            for (let j = 2; j + 2 < p.length; j += 2)
-                flip ? quad(p[j+2]*cc, p[j+2]*ss, p[j+3], p[j]*cc, p[j]*ss, p[j+1], p[0]*cc, p[0]*ss, p[1], p[0]*cc, p[0]*ss, p[1]) :
-                       quad(p[0]*cc, p[0]*ss, p[1], p[j]*cc, p[j]*ss, p[j+1], p[j+2]*cc, p[j+2]*ss, p[j+3], p[j+2]*cc, p[j+2]*ss, p[j+3]);
+            // clip every strip to r >= rMin, linearly interpolating z where a chamfer crosses rMin
+            let cutZ = h3;
+            for (const s of STRIPS)
+            {
+                const a = p[s], b = p[s + 1];
+                if (a[0] < rMin && b[0] > rMin)
+                    cutZ = a[1] + (b[1] - a[1])*(rMin - a[0])/(b[0] - a[0]);
+            }
+            for (let k = 0; k < 9; ++k)
+                if (p[k][0] <= rMin) p[k][0] = rMin;
+            // find the first strip with real width past rMin to set the cut wall height cleanly
+            for (let k = STRIPS.length; k--;)
+            {
+                const s = STRIPS[k];
+                if (p[s + 1][0] - p[s][0] > 1e-9)
+                {
+                    if (p[s][0] <= rMin + 1e-12) cutZ = p[s][1];
+                }
+            }
+            // re-interpolate the exact crossing point so sloped walls never get a vertical kink at rMin
+            for (const s of STRIPS)
+            {
+                const ra = s === 0 ? r0 : s === 1 ? r1Top : s === 2 ? r1 : s === 4 ? r3 : s === 5 ? r4 : s === 6 ? r4Top : r5 - b5;
+                const rb = s === 0 ? r1Top : s === 1 ? r1 : s === 2 ? r2 : s === 4 ? r4 : s === 5 ? r4Top : s === 6 ? r5 - b5 : r5;
+                if (ra < rMin && rb > rMin)
+                {
+                    const za = s <= 1 ? h0 : s <= 3 ? h1 : s <= 5 ? h2 : h3;
+                    const zb = s === 0 ? h0 : s <= 2 ? h1 : s === 4 ? h2 : s <= 6 ? h3 : h3 - b5;
+                    p[s][1] = za + (zb - za)*(rMin - ra)/(rb - ra);
+                    cutZ = p[s][1];
+                }
+            }
+            for (let k = 0; k < 9; ++k)
+                if (p[k][0] <= rMin + 1e-12) p[k][1] = cutZ;
+        }
+        return p;
+    };
+    let last, lastC = 0, lastS = 0, lastAngle = -1e9, c = 0, s = 0, p;
+    // radial cut face of a sector: triangulated cleanly over the 2 back-face spans [0..3] and [4..8]
+    const cap = (cc, ss, prof, flip) =>
+    {
+        const tri = (ra, za, rb, zb, rc, zc) =>
+        {
+            if (Math.abs((rb - ra)*(zc - za) - (rc - ra)*(zb - za)) < 1e-14) return;
+            flip ? quad(ra*cc, ra*ss, za, rc*cc, rc*ss, zc, rb*cc, rb*ss, zb, rb*cc, rb*ss, zb) :
+                   quad(ra*cc, ra*ss, za, rb*cc, rb*ss, zb, rc*cc, rc*ss, zc, rc*cc, rc*ss, zc);
+        };
+        // inner solid [0..3]: fan from bottom-left (r0, 0) (boss->web only steps flat or down, so always convex)
+        if (prof[3][0] - prof[0][0] > 1e-12)
+        {
+            const r0 = prof[0][0];
+            tri(r0, z0, prof[3][0], z0, prof[3][0], prof[3][1]);
+            for (let k = 3; k > 0; --k)
+                tri(r0, z0, prof[k][0], prof[k][1], prof[k - 1][0], prof[k - 1][1]);
+        }
+        // outer solid [4..8]: fan from the reflex corner P[5] (foot of rim bevel), always convex for any rim height
+        if (prof[8][0] - prof[4][0] > 1e-12)
+        {
+            const [r5, z5] = prof[5], r4 = prof[4][0], r8 = prof[8][0];
+            tri(r5, z5, prof[4][0], prof[4][1], r4, z0);
+            tri(r5, z5, r4, z0, r8, z0);
+            tri(r5, z5, r8, z0, prof[8][0], prof[8][1]);
+            tri(r5, z5, prof[8][0], prof[8][1], prof[7][0], prof[7][1]);
+            tri(r5, z5, prof[7][0], prof[7][1], prof[6][0], prof[6][1]);
         }
     };
     for (const a of samples)
     {
         if (a - lastAngle < 1e-7) continue;
-        // on a whole wheel the last sample is the first again, exactly, so the ring closes
         const at = whole && a === a1 ? a0 : a;
         c = Math.cos(at), s = Math.sin(at);
-        r = radiiAt(at);
-        // an opening thinner than a hair is closed, so its two walls never lie on top of each other
-        if (r[3] - r[2] < 1e-5) r[3] = r[2];
-        // the height of the metal at the cut: that of the first strip that still has some width here
-        let cutZ = heights[3];
-        if (rMin)
-        {
-            for (let k = 0; k < 5; ++k) r[k] = Math.max(r[k], rMin);
-            for (let k = 3; k >= 0; --k)
-                if (r[stripFrom[k] + 1] - r[stripFrom[k]] > 1e-9) cutZ = heights[k];
-            r.cutZ = cutZ;
-        }
+        p = profileAt(at);
         if (last)
         {
-            for (let k = 0; k < 4; ++k)
+            for (const i of STRIPS)
             {
-                // front and back faces of a strip
-                const i = stripFrom[k], j = i + 1, z = heights[k];
-                quad(last[i]*lastC, last[i]*lastS, z, last[j]*lastC, last[j]*lastS, z, r[j]*c, r[j]*s, z, r[i]*c, r[i]*s, z);
-                quad(r[i]*c, r[i]*s, z0, r[j]*c, r[j]*s, z0, last[j]*lastC, last[j]*lastS, z0, last[i]*lastC, last[i]*lastS, z0);
+                const j = i + 1;
+                // front face (flat or sloped bevel)
+                quad(last[i][0]*lastC, last[i][0]*lastS, last[i][1],
+                     last[j][0]*lastC, last[j][0]*lastS, last[j][1],
+                     p[j][0]*c, p[j][0]*s, p[j][1],
+                     p[i][0]*c, p[i][0]*s, p[i][1]);
             }
-            if (rMin) // the cut, as high as the metal stands at each end of it
-                quad(r[0]*c, r[0]*s, z0, last[0]*lastC, last[0]*lastS, z0, last[0]*lastC, last[0]*lastS, last.cutZ, r[0]*c, r[0]*s, cutZ);
-            else wall(0, z0, heights[0]);               // the axle hole
-            if (r[1] > rMin) wall(1, heights[0], heights[1]); // the step off the boss
-            if (last[3] - last[2] > 1e-9 || r[3] - r[2] > 1e-9)
-                wall(2, heights[1], z0), wall(3, z0, heights[2]); // the two sides of an opening, where it has width
-            else wall(2, heights[1], heights[2]);
-            if (r[4] > rMin) wall(4, heights[2], heights[3]); // the step at the rim
-            wall(5, heights[3], z0);                    // the outline
+            // back face at z = 0: just 2 spans (inner 0..3, outer 4..8), cutting 30% of vertices
+            for (const [i, j] of [[0, 3], [4, 8]])
+                quad(p[i][0]*c, p[i][0]*s, z0, p[j][0]*c, p[j][0]*s, z0,
+                     last[j][0]*lastC, last[j][0]*lastS, z0, last[i][0]*lastC, last[i][0]*lastS, z0);
+            // inner wall (axle hole or rMin cut)
+            quad(p[0][0]*c, p[0][0]*s, z0, last[0][0]*lastC, last[0][0]*lastS, z0,
+                 last[0][0]*lastC, last[0][0]*lastS, last[0][1], p[0][0]*c, p[0][0]*s, p[0][1]);
+            // opening walls (where the window has width)
+            if (last[4][0] - last[3][0] > 1e-9 || p[4][0] - p[3][0] > 1e-9)
+            {
+                quad(last[3][0]*lastC, last[3][0]*lastS, z0, p[3][0]*c, p[3][0]*s, z0,
+                     p[3][0]*c, p[3][0]*s, p[3][1], last[3][0]*lastC, last[3][0]*lastS, last[3][1]);
+                quad(p[4][0]*c, p[4][0]*s, z0, last[4][0]*lastC, last[4][0]*lastS, z0,
+                     last[4][0]*lastC, last[4][0]*lastS, last[4][1], p[4][0]*c, p[4][0]*s, p[4][1]);
+            }
+            // outer wall (teeth / rim edge)
+            quad(last[8][0]*lastC, last[8][0]*lastS, z0, p[8][0]*c, p[8][0]*s, z0,
+                 p[8][0]*c, p[8][0]*s, p[8][1], last[8][0]*lastC, last[8][0]*lastS, last[8][1]);
         }
-        else if (!whole) cap(c, s, r, false);
-        last = r, lastC = c, lastS = s, lastAngle = a;
+        else if (!whole) cap(c, s, p, false);
+        last = p, lastC = c, lastS = s, lastAngle = a;
     }
     if (!whole) cap(lastC, lastS, last, true);
     return {positions, normals, uvs, indices};
@@ -990,53 +1044,191 @@ function cineCameraAt(t, anchors)
 // CINE END
 
 ///////////////////////////////////////////////////////////////////////////////
-// THE LOOK - the plate stands upright in the XY plane, its front face at z = 0, and the camera looks at it from +Z
+// THEMES & STUDIO LOOK - each machine picks a bold, consistent horology theme: its own metals, finishes, enamel,
+// jewels, plate palette, and studio lighting. Edit or remove entries in THEMES freely to tune the lineup.
 
 const PLATE_THICK = .3;
 const CAM_FOV = .6;
 const AXLE_CAP = .07;              // how far an axle stands proud of its top gear
 
-// Three metals. A polished metal has almost no color of its own: what you see is the room, tinted. So each metal is
-// a dark base color and its own copy of the room to reflect, painted in its tint.
-const METALS =
-[
-    {name: 'brass', tint: [1, .66, .26], share: .5},
-    {name: 'steel', tint: [.72, .76, .82], share: .28},
-    {name: 'rose',  tint: [1, .56, .40], share: .22},
-    {name: 'blued', tint: [.22, .38, 1], share: 0}, // heat blued steel, for the screws only
-];
-const METAL_BASE = .22, METAL_REFLECT = .8, METAL_SPECULAR = .8, METAL_SHINE = 60;
-const BRUSH_DEPTH = .3;           // how strongly the brushed finish leans the surface
-
-// The room the metal reflects: dark, with a few soft lamps behind and around the camera. The gears face the camera,
-// so what their faces show is mostly what is behind it, and it slides across them as the camera drifts.
-const ROOM_LAMPS =
-[
-    {dir: [-.22, .2, .96],  radius: .4,  power: 1.1, color: [1, .95, .86]},  // the key, a soft box up and to the left
-    {dir: [-.3, .27, .92],  radius: .1,  power: 1.3, color: [1, .97, .92]},  // its hot middle, where metal flares
-    {dir: [.42, -.1, .9],   radius: .28, power: .75, color: [1, .78, .55]},  // a warm lamp to the right
-    {dir: [-.12, -.4, .9],  radius: .34, power: .75, color: [.6, .74, 1]},   // cool bounce from below
-    {dir: [.55, .5, .67],   radius: .5,  power: .6,  color: [1, .86, .7]},   // a wide soft wall of light up to the right,
-                                                                             // for when the camera looks from low on the left
-    {dir: [0, .2, -1],      radius: .9,  power: .4,  color: [.7, .8, 1]},    // a dim glow behind the plate, for the rims
-];
-function roomColor(d, tint)
+// High-contrast watch-studio environment: a full gallery of luminous overhead & side softbox strips spanning BOTH
+// left (-X) and right (+X) halves of the front hemisphere, separated by crisp dark studio flags so reflections stay
+// lively and evenly lit across the entire plate while sweeping bright-to-dark bands as wheels turn.
+function studioRoomColor(d, tint, light)
 {
-    let r = .055, g = .057, b = .068;
-    for (const lamp of ROOM_LAMPS)
-    {
-        const [x, y, z] = lamp.dir, length = Math.hypot(x, y, z);
-        const angle = Math.acos(clamp((d.x*x + d.y*y + d.z*z)/length, -1, 1));
-        // a soft edged disc of light: full at its middle, fading all the way out to 170% of its radius
-        const k = lamp.power*smoothStep(clamp((lamp.radius*1.7 - angle)/(lamp.radius*1.5), 0, 1));
-        r += lamp.color[0]*k, g += lamp.color[1]*k, b += lamp.color[2]*k;
-    }
-    return rgb(Math.min(r*tint[0], 4), Math.min(g*tint[1], 4), Math.min(b*tint[2], 4));
+    const base = light.roomBase || .12;
+    // gentle studio dome fill across the front hemisphere so no side of the plate ever falls into a black void
+    const front = smoothStep(clamp(d.z*.75 + .35, 0, 1));
+    let r = base + front*.16, g = base*1.02 + front*.16, b = base*1.10 + front*.18;
+    // softbox 1 (upper-left to center): lights the left and middle gears cleanly
+    const s1 = smoothStep(clamp((.28 - Math.abs(d.x*.80 - d.y*.60 + .34))/.22, 0, 1))*smoothStep(clamp((d.z - .15)/.45, 0, 1));
+    // softbox 2 (upper-right diagonal): lights the center and right gears cleanly
+    const s2 = smoothStep(clamp((.28 - Math.abs(d.x*.75 + d.y*.66 - .26))/.22, 0, 1))*smoothStep(clamp((d.z - .15)/.45, 0, 1));
+    // crisp bright core ribbons inside both softboxes for sharp metallic flares
+    const c1 = smoothStep(clamp((.08 - Math.abs(d.x*.80 - d.y*.60 + .34))/.06, 0, 1))*smoothStep(clamp((d.z - .35)/.35, 0, 1));
+    const c2 = smoothStep(clamp((.08 - Math.abs(d.x*.75 + d.y*.66 - .26))/.06, 0, 1))*smoothStep(clamp((d.z - .35)/.35, 0, 1));
+    // wide lower bounce strip across -Y so the bottom half gleams too
+    const s3 = smoothStep(clamp((.22 - Math.abs(d.y + .42))/.18, 0, 1))*smoothStep(clamp((d.z - .1)/.5, 0, 1));
+    // grazing bevel ring (|d.z| ~ 0.15..0.55) to catch all 45-degree anglage chamfers and tooth flanks all around
+    const bevelRing = smoothStep(clamp(1 - Math.abs(d.z - .36)/.26, 0, 1))*(.55 + .45*Math.abs(d.x*.5 + d.y*.86));
+    const [kr, kg, kb] = light.roomKey, [rr, rg, rb] = light.roomRim;
+    const k1 = (s1 + s2)*.42 + (c1 + c2)*.38;
+    const k2 = s3*.44 + bevelRing*.42;
+    r += kr*k1 + rr*k2;
+    g += kg*k1 + rg*k2;
+    b += kb*k1 + rb*k2;
+    return rgb(clamp(r*tint[0], 0, 1), clamp(g*tint[1], 0, 1), clamp(b*tint[2], 0, 1));
 }
 
-let machine, plateObject;
+// Each theme is a self-contained palette. Materials specify tint, base diffuse, reflectivity, specular, shininess,
+// normal finish, and optional procedural albedo/emissive texture (tex / glow).
+const THEMES =
+[
+    {
+        id: 'classic', name: 'Classic Horology',
+        materials: [
+            {name: 'brass',     tint: [1.0, .74, .30], base: .26, reflect: .86, spec: 1.0, shine: 420, share: .34, finish: 'sunray'},
+            {name: 'steel',     tint: [.84, .88, .94], base: .22, reflect: .90, spec: 1.0, shine: 620, share: .26, finish: 'concentric'},
+            {name: 'rosegold',  tint: [1.0, .60, .44], base: .25, reflect: .86, spec: 1.0, shine: 480, share: .22, finish: 'geneve'},
+            {name: 'champagne', tint: [.98, .86, .58], base: .24, reflect: .84, spec: .95, shine: 320, share: .18, finish: 'rosette'},
+        ],
+        screw: {name: 'blued', tint: [.20, .42, 1.0], base: .20, reflect: .90, spec: 1.0, shine: 700},
+        jewel: [.75, .03, .10],
+        enamel: [[.03, .14, .56], [.52, .04, .09], [.03, .36, .20]],
+        plate: {tones: [[.07, .075, .095], [.10, .09, .085], [.06, .07, .09], [.09, .075, .075]], finish: 'perlage', shine: 120, reflect: .26},
+        light: {sun: [.62, .57, .48], amb: [.08, .08, .10], key: [1, .84, .62], rim: [.52, .72, 1], roomKey: [1, .95, .86], roomRim: [.62, .78, 1], roomBase: .045},
+    },
+    {
+        id: 'blackgold', name: 'Obsidian & Gold',
+        materials: [
+            {name: 'gold24k',     tint: [1.0, .80, .22], base: .28, reflect: .92, spec: 1.0, shine: 680, share: .38, finish: 'sunray'},
+            {name: 'blackchrome', tint: [.34, .36, .42], base: .11, reflect: .94, spec: 1.0, shine: 850, share: .30, finish: 'geneve'},
+            {name: 'rubybronze',  tint: [.92, .30, .28], base: .22, reflect: .84, spec: 1.0, shine: 420, share: .16, finish: 'barleycorn'},
+            {name: 'palechamp',   tint: [1.0, .88, .54], base: .24, reflect: .88, spec: 1.0, shine: 520, share: .16, finish: 'snailing'},
+        ],
+        screw: {name: 'goldscrew', tint: [1.0, .82, .26], base: .25, reflect: .92, spec: 1.0, shine: 750},
+        jewel: [.92, .04, .12],
+        enamel: [[.56, .03, .08], [.08, .08, .10], [.72, .48, .06]],
+        plate: {tones: [[.04, .04, .05], [.075, .045, .05], [.05, .048, .042], [.035, .035, .042]], finish: 'sunray', shine: 160, reflect: .30},
+        light: {sun: [.66, .58, .42], amb: [.06, .055, .065], key: [1, .82, .48], rim: [.95, .36, .28], roomKey: [1, .92, .72], roomRim: [1, .68, .42], roomBase: .035},
+    },
+    {
+        id: 'midnight', name: 'Midnight Sapphire',
+        materials: [
+            {name: 'bluedsteel', tint: [.22, .48, 1.0], base: .22, reflect: .90, spec: 1.0, shine: 640, share: .32, finish: 'sunray'},
+            {name: 'platinum',   tint: [.88, .92, .98], base: .24, reflect: .92, spec: 1.0, shine: 760, share: .30, finish: 'geneve'},
+            {name: 'sapphire',   tint: [.34, .68, 1.0], base: .20, reflect: .86, spec: 1.0, shine: 500, share: .20, finish: 'rosette'},
+            {name: 'starlight',  tint: [1.0, .86, .48], base: .24, reflect: .88, spec: 1.0, shine: 560, share: .18, finish: 'barleycorn'},
+        ],
+        screw: {name: 'goldscrew', tint: [1.0, .84, .36], base: .24, reflect: .92, spec: 1.0, shine: 720},
+        jewel: [.15, .62, 1.0],
+        enamel: [[.04, .18, .66], [.12, .06, .48], [.04, .38, .56]],
+        plate: {tones: [[.04, .065, .14], [.055, .085, .17], [.035, .055, .11], [.07, .08, .15]], finish: 'barleycorn', shine: 150, reflect: .28},
+        light: {sun: [.52, .60, .72], amb: [.06, .08, .13], key: [.76, .88, 1], rim: [1, .82, .48], roomKey: [.85, .94, 1], roomRim: [1, .84, .56], roomBase: .045},
+    },
+    {
+        id: 'anodized', name: 'Anodized Prism',
+        materials: [
+            {name: 'teal',    tint: [.14, .92, .86], base: .26, reflect: .82, spec: 1.0, shine: 260, share: .22, finish: 'sunray', tex: 'anodized'},
+            {name: 'magenta', tint: [1.0, .22, .64], base: .26, reflect: .82, spec: 1.0, shine: 260, share: .22, finish: 'concentric', tex: 'anodized'},
+            {name: 'orange',  tint: [1.0, .54, .12], base: .27, reflect: .82, spec: 1.0, shine: 280, share: .20, finish: 'ripples', tex: 'anodized'},
+            {name: 'violet',  tint: [.62, .34, 1.0], base: .25, reflect: .82, spec: 1.0, shine: 260, share: .18, finish: 'rosette', tex: 'anodized'},
+            {name: 'chrome',  tint: [.90, .93, .97], base: .22, reflect: .94, spec: 1.0, shine: 820, share: .18, finish: 'geneve'},
+        ],
+        screw: {name: 'chrome', tint: [.92, .95, 1.0], base: .22, reflect: .94, spec: 1.0, shine: 850},
+        jewel: [.12, .96, .88],
+        enamel: [[.05, .52, .56], [.64, .06, .38], [.34, .10, .66]],
+        plate: {tones: [[.055, .058, .068], [.072, .068, .082], [.048, .052, .062], [.068, .062, .072]], finish: 'hobnail', shine: 90, reflect: .20},
+        light: {sun: [.64, .64, .66], amb: [.08, .08, .095], key: [1, .96, .92], rim: [.58, .88, 1], roomKey: [1, .98, .96], roomRim: [.78, .90, 1], roomBase: .05},
+    },
+    {
+        id: 'verdigris', name: 'Copper & Verdigris',
+        materials: [
+            {name: 'copper',    tint: [1.0, .52, .32], base: .26, reflect: .86, spec: 1.0, shine: 460, share: .32, finish: 'sunray'},
+            {name: 'bronze',    tint: [.84, .60, .32], base: .24, reflect: .80, spec: .95, shine: 280, share: .26, finish: 'hobnail'},
+            {name: 'verdigris', tint: [.32, .84, .70], base: .32, reflect: .62, spec: .80, shine: 120, share: .24, finish: 'ripples', tex: 'verdigris'},
+            {name: 'pewter',    tint: [.62, .66, .64], base: .20, reflect: .78, spec: .90, shine: 220, share: .18, finish: 'concentric'},
+        ],
+        screw: {name: 'copper', tint: [1.0, .54, .34], base: .24, reflect: .88, spec: 1.0, shine: 520},
+        jewel: [.10, .82, .54],
+        enamel: [[.08, .44, .36], [.48, .18, .08], [.14, .30, .28]],
+        plate: {tones: [[.11, .075, .058], [.065, .10, .092], [.09, .065, .052], [.08, .088, .075]], finish: 'hobnail', shine: 100, reflect: .22},
+        light: {sun: [.68, .54, .40], amb: [.08, .085, .08], key: [1, .76, .48], rim: [.36, .92, .78], roomKey: [1, .88, .72], roomRim: [.48, .92, .82], roomBase: .05},
+    },
+    {
+        id: 'titanium', name: 'Heat-Tinted Titanium',
+        materials: [
+            {name: 'torched',   tint: [.94, .88, 1.0], base: .26, reflect: .88, spec: 1.0, shine: 520, share: .34, finish: 'sunray', tex: 'titanium'},
+            {name: 'greyti',    tint: [.68, .72, .78], base: .22, reflect: .82, spec: .95, shine: 320, share: .24, finish: 'geneve'},
+            {name: 'strawti',   tint: [.98, .82, .52], base: .24, reflect: .88, spec: 1.0, shine: 540, share: .22, finish: 'ripples', tex: 'titanium'},
+            {name: 'violetti',  tint: [.66, .52, 1.0], base: .24, reflect: .88, spec: 1.0, shine: 560, share: .20, finish: 'rosette'},
+        ],
+        screw: {name: 'blueti', tint: [.32, .68, 1.0], base: .22, reflect: .92, spec: 1.0, shine: 720},
+        jewel: [.72, .22, 1.0],
+        enamel: [[.24, .12, .56], [.08, .28, .58], [.56, .34, .12]],
+        plate: {tones: [[.075, .082, .098], [.092, .088, .11], [.065, .072, .088], [.088, .082, .095]], finish: 'ripples', shine: 140, reflect: .28},
+        light: {sun: [.60, .62, .70], amb: [.08, .085, .105], key: [.88, .92, 1], rim: [.86, .58, 1], roomKey: [.94, .96, 1], roomRim: [.82, .68, 1], roomBase: .05},
+    },
+    {
+        id: 'ivory', name: 'Ivory & Gold',
+        materials: [
+            {name: 'porcelain', tint: [.98, .95, .88], base: .54, reflect: .52, spec: 1.0, shine: 420, share: .34, finish: 'concentric'},
+            {name: 'gold',      tint: [1.0, .78, .28], base: .28, reflect: .90, spec: 1.0, shine: 620, share: .32, finish: 'sunray'},
+            {name: 'obsidian',  tint: [.24, .25, .30], base: .10, reflect: .92, spec: 1.0, shine: 780, share: .18, finish: 'barleycorn'},
+            {name: 'champagne', tint: [1.0, .86, .62], base: .30, reflect: .84, spec: 1.0, shine: 460, share: .16, finish: 'geneve'},
+        ],
+        screw: {name: 'goldscrew', tint: [1.0, .78, .28], base: .26, reflect: .92, spec: 1.0, shine: 740},
+        jewel: [.82, .06, .14],
+        enamel: [[.06, .06, .08], [.54, .06, .10], [.10, .28, .22]],
+        plate: {tones: [[.42, .39, .33], [.36, .33, .28], [.45, .42, .35], [.32, .29, .24]], finish: 'geneve', shine: 140, reflect: .24},
+        light: {sun: [.74, .70, .62], amb: [.18, .17, .15], key: [1, .94, .82], rim: [.82, .88, 1], roomKey: [1, .97, .90], roomRim: [.88, .90, .96], roomBase: .14},
+    },
+    {
+        id: 'ember', name: 'Ember Forge',
+        materials: [
+            {name: 'forged',  tint: [.38, .38, .44], base: .13, reflect: .88, spec: 1.0, shine: 520, share: .34, finish: 'barleycorn'},
+            {name: 'ember',   tint: [.95, .44, .14], base: .24, reflect: .78, spec: 1.0, shine: 360, share: .24, finish: 'ripples', tex: 'ember', glow: 'ember'},
+            {name: 'molten',  tint: [1.0, .56, .20], base: .26, reflect: .86, spec: 1.0, shine: 480, share: .22, finish: 'sunray'},
+            {name: 'iron',    tint: [.54, .50, .52], base: .16, reflect: .82, spec: .95, shine: 300, share: .20, finish: 'hobnail'},
+        ],
+        screw: {name: 'ember', tint: [1.0, .48, .12], base: .28, reflect: .86, spec: 1.0, shine: 540, emissive: .28},
+        jewel: [1.0, .38, .04],
+        enamel: [[.85, .24, .03], [.58, .06, .02], [.96, .48, .05]],
+        enamelEmissive: .75,
+        plate: {tones: [[.04, .035, .038], [.06, .035, .03], [.035, .032, .038], [.05, .038, .032]], finish: 'ripples', shine: 130, reflect: .24},
+        light: {sun: [.64, .44, .34], amb: [.06, .045, .045], key: [1, .56, .22], rim: [1, .26, .12], roomKey: [1, .76, .52], roomRim: [1, .42, .18], roomBase: .035},
+    },
+];
+
+let currentThemeIndex = 0, currentTheme = THEMES[0];
+const roomCache = new Map;
+function getMaterialRoom(tint, theme)
+{
+    const key = theme.id + ':' + tint.map(v => Math.round(v*100)).join();
+    if (!roomCache.has(key))
+        roomCache.set(key, makeCubeMap(64, d => studioRoomColor(d, tint, theme.light)));
+    return roomCache.get(key);
+}
+
+// Pick a theme from the seed, guaranteed never to repeat the immediately previous theme.
+function pickThemeForSeed(seed, avoidIndex = -1)
+{
+    const asked = new URLSearchParams(location.search).get('theme');
+    if (asked !== null && avoidIndex < 0)
+    {
+        const byId = THEMES.findIndex(t => t.id === asked);
+        if (byId >= 0) return byId;
+        const n = +asked;
+        if (Number.isInteger(n) && n >= 0 && n < THEMES.length) return n;
+    }
+    let idx = Math.floor(simRandom(seed*2654435761 >>> 0)()*THEMES.length);
+    if (idx === avoidIndex) idx = (idx + 1 + Math.floor(simRandom(seed*97 + 13)()*(THEMES.length - 1))) % THEMES.length;
+    return idx;
+}
+
+let machine, plateObject, keyLight, rimLight;
 const lookAt = (k => k && vec3(...k.split(',').map(Number)))(new URLSearchParams(location.search).get('look'));
-const partObjects = [], axleObjects = [];
+const partObjects = [], axleObjects = [], plateScrews = [];
 const gearMeshCache = new Map;
 
 // an engine mesh from the sim's flat arrays, written straight into the layout the GPU takes
@@ -1050,21 +1242,181 @@ function meshFromData(data)
     return new Mesh().setVertexData(floats, new Uint32Array(data.indices));
 }
 
-// The finish on the metal: fine lines brushed outward from the centre, as a watchmaker's sunray finish. Each line
-// leans the surface a little, so a lamp's reflection breaks into rays that turn with the wheel.
-let brushedMap;
-function buildBrushedMap()
+// Procedural normal-map finishes and paired albedo / emissive textures. Every wheel carries a surface pattern that
+// sweeps studio highlights across it as it turns.
+const finishMaps = {}, colorMaps = {}, glowMaps = {};
+function makeCanvasTexture(size, draw, wrap = false)
 {
-    const size = 1024, lines = 1500, random = simRandom(11), depth = new Float32Array(lines);
-    for (let i = 0; i < lines; ++i) depth[i] = random();
-    brushedMap = normalMapFromHeight(vec2(size), (x, y) =>
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = size;
+    draw(canvas.getContext('2d'), size);
+    return new TextureInfo(canvas, true, wrap, false);
+}
+
+function buildFinishes()
+{
+    const S = 512, half = S/2;
+    // 1. Sunray: crisp radial watchmaker brushing
+    const lines = 900, rnd = simRandom(11), rayDepth = new Float32Array(lines);
+    for (let i = 0; i < lines; ++i) rayDepth[i] = rnd();
+    finishMaps.sunray = normalMapFromHeight(vec2(S), (x, y) =>
     {
-        const dx = x - size/2 + .5, dy = y - size/2 + .5, radius = Math.hypot(dx, dy)/(size/2);
-        const k = (Math.atan2(dy, dx)/(2*PI) + .5)*lines, i = Math.floor(k), blend = k - i;
-        const line = depth[i % lines]*(1 - blend) + depth[(i + 1) % lines]*blend;
-        // near the centre the lines crowd closer than a pixel, so they fade out there
-        return .5 + (line - .5)*clamp(radius*4 - .3, 0, 1);
-    }, BRUSH_DEPTH);
+        const dx = x - half + .5, dy = y - half + .5, rad = Math.hypot(dx, dy)/half;
+        const k = (Math.atan2(dy, dx)/(2*PI) + .5)*lines, i = Math.floor(k), b = k - i;
+        const line = rayDepth[i % lines]*(1 - b) + rayDepth[(i + 1) % lines]*b;
+        return .5 + (line - .5)*clamp(rad*4 - .2, 0, 1);
+    }, .55);
+
+    // 2. Snailing: logarithmic spiral grooves
+    finishMaps.snailing = normalMapFromHeight(vec2(S), (x, y) =>
+    {
+        const dx = x - half + .5, dy = y - half + .5, rad = Math.hypot(dx, dy)/half;
+        return .5 + .5*Math.sin(rad*110 + Math.atan2(dy, dx)*10)*clamp(rad*5 - .3, 0, 1);
+    }, .65);
+
+    // 3. Cotes de Geneve: wide parallel bands with curved abrasive ribs
+    finishMaps.geneve = normalMapFromHeight(vec2(256), (x, y) =>
+    {
+        const bands = 6, u = (x/256)*bands, f = u - Math.floor(u);
+        const rib = Math.sin((y/256 + Math.sin(f*PI)*.18)*2*PI*16)*.18;
+        const arch = Math.sin(f*PI);
+        return .5 + (arch - .5)*.65 + rib;
+    }, .55);
+
+    // 4. Guilloche barleycorn: engine-turned interlocking diamond waves
+    finishMaps.barleycorn = normalMapFromHeight(vec2(256), (x, y) =>
+    {
+        const u = x/256*2*PI*10, v = y/256*2*PI*10;
+        const a = Math.sin(u + Math.sin(v)*.9), b = Math.sin(v + Math.sin(u)*.9);
+        return .5 + .25*(a + b) + .2*a*b;
+    }, .6);
+
+    // 5. Guilloche wave rosette: concentric sinusoidal floral rings
+    finishMaps.rosette = normalMapFromHeight(vec2(S), (x, y) =>
+    {
+        const dx = x - half + .5, dy = y - half + .5, rad = Math.hypot(dx, dy)/half, a = Math.atan2(dy, dx);
+        const wave = Math.sin(rad*95 + Math.sin(a*12)*2.4)*.5 + Math.sin(a*24)*.22;
+        return .5 + .45*wave*clamp(rad*4.5 - .25, 0, 1);
+    }, .6);
+
+    // 6. Concentric lathe rings: fine circular grooves
+    finishMaps.concentric = normalMapFromHeight(vec2(S), (x, y) =>
+    {
+        const dx = x - half + .5, dy = y - half + .5, rad = Math.hypot(dx, dy)/half;
+        return .5 + .5*Math.sin(rad*140)*clamp(rad*4 - .2, 0, 1);
+    }, .5);
+
+    // 7. Hobnail (Clous de Paris): crisp grid of tiny pyramids
+    finishMaps.hobnail = normalMapFromHeight(vec2(256), (x, y) =>
+    {
+        const cells = 12, fx = Math.abs(((x/256*cells) % 1) - .5)*2, fy = Math.abs(((y/256*cells) % 1) - .5)*2;
+        return 1 - Math.max(fx, fy);
+    }, .65);
+
+    // 8. Radial ripples: sunburst waves
+    finishMaps.ripples = normalMapFromHeight(vec2(S), (x, y) =>
+    {
+        const dx = x - half + .5, dy = y - half + .5, rad = Math.hypot(dx, dy)/half, a = Math.atan2(dy, dx);
+        return .5 + .45*Math.sin(a*18 + rad*28)*Math.cos(rad*42)*clamp(rad*4 - .2, 0, 1);
+    }, .6);
+
+    // 9. Perlage: overlapping fish-scale circles (tileable)
+    const tile = 256, across = 4, spacing = tile/across, reach = spacing*.72;
+    finishMaps.perlage = normalMapFromHeight(vec2(tile), (x, y) =>
+    {
+        let height = .5, order = -1;
+        for (let row = -1; row <= across; ++row)
+        for (let column = -1; column <= across; ++column)
+        {
+            const cx = (column + (row & 1 ? .5 : 0) + .5)*spacing, cy = (row + .5)*spacing, d = Math.hypot(x - cx, y - cy);
+            const rank = ((row + across) % across)*across + (column + across) % across;
+            if (d < reach && rank > order)
+                order = rank, height = .5 + .5*Math.sin(d/reach*18)*(1 - .5*d/reach);
+        }
+        return height;
+    }, .5);
+
+    // Paired procedural color textures for iridescent / patinated / glowing materials
+    colorMaps.titanium = makeCanvasTexture(256, (c, s) =>
+    {
+        const g = c.createRadialGradient(s*.5, s*.5, s*.04, s*.5, s*.5, s*.52);
+        g.addColorStop(0, '#ffe3a8'); g.addColorStop(.32, '#e895c8');
+        g.addColorStop(.62, '#7d6cff'); g.addColorStop(.85, '#3cb0ff'); g.addColorStop(1, '#c4d4ff');
+        c.fillStyle = g; c.fillRect(0, 0, s, s);
+    });
+    colorMaps.anodized = makeCanvasTexture(256, (c, s) =>
+    {
+        const g = c.createRadialGradient(s*.5, s*.5, s*.05, s*.5, s*.5, s*.52);
+        g.addColorStop(0, '#ffffff'); g.addColorStop(.55, '#dcdcdc'); g.addColorStop(1, '#989898');
+        c.fillStyle = g; c.fillRect(0, 0, s, s);
+    });
+    colorMaps.verdigris = makeCanvasTexture(256, (c, s) =>
+    {
+        const g = c.createRadialGradient(s*.5, s*.5, s*.06, s*.5, s*.5, s*.52);
+        g.addColorStop(0, '#9ef0d8'); g.addColorStop(.45, '#58c4a6');
+        g.addColorStop(.8, '#7a9e74'); g.addColorStop(1, '#c48658');
+        c.fillStyle = g; c.fillRect(0, 0, s, s);
+    });
+    colorMaps.ember = makeCanvasTexture(256, (c, s) =>
+    {
+        const g = c.createRadialGradient(s*.5, s*.5, s*.06, s*.5, s*.5, s*.5);
+        g.addColorStop(0, '#4a2b22'); g.addColorStop(.7, '#342426'); g.addColorStop(1, '#583024');
+        c.fillStyle = g; c.fillRect(0, 0, s, s);
+        c.strokeStyle = '#ff8a3a'; c.lineWidth = 2;
+        for (const f of [.24, .37, .44]) { c.beginPath(); c.arc(s*.5, s*.5, s*f, 0, 2*PI); c.stroke(); }
+        for (let k = 0; k < 24; ++k)
+        {
+            const a = k*PI/12;
+            c.beginPath(); c.moveTo(s*.5 + Math.cos(a)*s*.37, s*.5 + Math.sin(a)*s*.37);
+            c.lineTo(s*.5 + Math.cos(a)*s*.44, s*.5 + Math.sin(a)*s*.44); c.stroke();
+        }
+    });
+    glowMaps.ember = makeCanvasTexture(256, (c, s) =>
+    {
+        c.fillStyle = '#000000'; c.fillRect(0, 0, s, s);
+        c.strokeStyle = '#ff6a14'; c.lineWidth = 2.2; c.shadowColor = '#ff4400'; c.shadowBlur = 5;
+        for (const f of [.24, .37]) { c.beginPath(); c.arc(s*.5, s*.5, s*f, 0, 2*PI); c.stroke(); }
+        for (let k = 0; k < 12; ++k)
+        {
+            const a = k*PI/6;
+            c.beginPath(); c.moveTo(s*.5 + Math.cos(a)*s*.24, s*.5 + Math.sin(a)*s*.24);
+            c.lineTo(s*.5 + Math.cos(a)*s*.37, s*.5 + Math.sin(a)*s*.37); c.stroke();
+        }
+    });
+
+    // Two-tone patterned enamel inlay textures (tinted by the inlay's color)
+    colorMaps.enamelStar = makeCanvasTexture(256, (c, s) =>
+    {
+        c.fillStyle = '#d8d8d8'; c.fillRect(0, 0, s, s);
+        c.fillStyle = '#ffffff';
+        for (let k = 0; k < 16; ++k)
+        {
+            if (k & 1) continue;
+            c.beginPath(); c.moveTo(s/2, s/2);
+            c.arc(s/2, s/2, s*.55, k*PI/8, (k + 1)*PI/8); c.closePath(); c.fill();
+        }
+        c.strokeStyle = '#ffe9b8'; c.lineWidth = 5;
+        c.beginPath(); c.arc(s/2, s/2, s*.33, 0, 2*PI); c.stroke();
+    });
+    colorMaps.enamelRings = makeCanvasTexture(256, (c, s) =>
+    {
+        const g = c.createRadialGradient(s/2, s/2, s*.08, s/2, s/2, s*.5);
+        g.addColorStop(0, '#ffffff'); g.addColorStop(.5, '#b8b8b8'); g.addColorStop(1, '#f4f4f4');
+        c.fillStyle = g; c.fillRect(0, 0, s, s);
+        c.strokeStyle = '#fff0c8'; c.lineWidth = 4;
+        for (const f of [.24, .34, .42]) { c.beginPath(); c.arc(s/2, s/2, s*f, 0, 2*PI); c.stroke(); }
+    });
+    colorMaps.enamelStripes = makeCanvasTexture(256, (c, s) =>
+    {
+        c.fillStyle = '#b4b4b4'; c.fillRect(0, 0, s, s);
+        c.fillStyle = '#ffffff';
+        for (let k = 0; k < 12; ++k)
+        {
+            const a = k*PI/6;
+            c.beginPath(); c.moveTo(s/2, s/2);
+            c.arc(s/2, s/2, s*.55, a, a + PI/14); c.closePath(); c.fill();
+        }
+    });
 }
 
 // a part's shape as the sim's triangles, whole or a sector of it: a gear's or a pulley's
@@ -1083,130 +1435,149 @@ function partMesh(p)
     return gearMeshCache.get(key);
 }
 
-function setMetal(object, metal)
+function setMetal(object, metal, theme = currentTheme, finishOverride)
 {
-    const [r, g, b] = metal.tint;
-    object.color = rgb(r*METAL_BASE, g*METAL_BASE, b*METAL_BASE);
-    object.specular = METAL_SPECULAR;
-    object.shininess = METAL_SHINE;
-    object.reflectivity = METAL_REFLECT;
-    object.environment = metal.room;
-    object.normalMap = brushedMap;
+    const [r, g, b] = metal.tint, base = metal.base ?? .24;
+    object.color = rgb(r*base, g*base, b*base);
+    object.specular = metal.spec ?? 1;
+    object.shininess = metal.shine ?? 420;
+    object.reflectivity = metal.reflect ?? .86;
+    object.environment = getMaterialRoom(metal.tint, theme);
+    const fin = finishOverride || metal.finish || 'sunray';
+    object.normalMap = fin === 'none' ? undefined : finishMaps[fin];
+    object.normalScale = fin === 'snailing' || fin === 'barleycorn' || fin === 'rosette' ? .72 : .55;
+    object.emissive = metal.emissive || 0;
+    if (metal.tex && colorMaps[metal.tex])
+    {
+        const tex = colorMaps[metal.tex];
+        object.tileInfo = new TileInfo(vec2(), tex.size, tex, 0, 0);
+        // textured materials keep brighter color multiplier so the canvas gradient reads cleanly
+        object.color = rgb(Math.min(1, r*base*2.2), Math.min(1, g*base*2.2), Math.min(1, b*base*2.2));
+    }
+    else object.tileInfo = undefined;
+    if (metal.glow && glowMaps[metal.glow])
+    {
+        object.emissiveMap = glowMaps[metal.glow];
+        object.emissiveMapColor = rgb(1.35, .52, .10);
+    }
+    else object.emissiveMap = undefined;
 }
 
-// which metal a part is cut from: settled by the seed and the part, so a machine always looks the same
-function partMetal(machine, id)
+// which metal a part is cut from: settled by the seed, theme, and part, so a machine always looks the same
+function partMetal(machine, id, theme = currentTheme)
 {
-    // an escapement is always the same: a steel wheel and fork, a brass balance
-    const kind = machine.parts[id].kind;
-    if (kind === 'escape' || kind === 'fork') return METALS[1];
-    if (kind === 'balance') return METALS[0];
+    const kind = machine.parts[id].kind, mats = theme.materials;
+    if (kind === 'escape' || kind === 'fork') return mats[1 % mats.length];
+    if (kind === 'balance') return mats[0];
     let k = simRandom(machine.seed*7919 + id*104729)();
-    for (const metal of METALS)
+    for (const metal of mats)
         if ((k -= metal.share) < 0) return metal;
-    return METALS[0];
+    return mats[0];
+}
+
+// pick a secondary normal-map finish for engraved / varied wheels so adjacent gears catch light differently
+const FINISH_POOL = ['sunray', 'snailing', 'geneve', 'barleycorn', 'rosette', 'concentric', 'hobnail', 'ripples'];
+function partFinish(machine, id, metal)
+{
+    const p = machine.parts[id];
+    if (p.accent === 'engraved')
+    {
+        const pick = ['snailing', 'barleycorn', 'rosette', 'geneve', 'ripples'];
+        return pick[Math.floor(simRandom(machine.seed*3571 + id*4099)()*pick.length)];
+    }
+    return metal.finish || FINISH_POOL[id % FINISH_POOL.length];
 }
 
 ///////////////////////////////////////////////////////////////////////////////
-// ACCENTS - the small things that make it a watch: jewels, blued screws, a finished plate, engraving and enamel
+// ACCENTS - the small things that make it a watch: jewels, screws, a finished plate, engraving and enamel
 
-const ENAMEL_TONES = [[.02, .09, .42], [.40, .03, .06], [.02, .27, .14]]; // deep blue, oxblood, green
 const INLAY_LIFT = .004;           // enamel sits a hair above the web it fills, so the two never fight for a pixel
 const JEWEL_SIZE = .2;
 const SCREW_SIZE = .3, SCREW_INSET = .32;
 const PLATE_BLEED = 14;            // how far the plate runs on past the part the gears stand on
-let snailedMap, perlageMap, jewelMesh, screwMesh, slotMesh;
+let jewelMesh, screwMesh, slotMesh;
 const inlayMeshCache = new Map;
 
 function buildAccents()
 {
-    // Engraving: a fine spiral cut into the face, the finish watchmakers call snailing. On a turning wheel the
-    // light runs along the spiral's arms.
-    const size = 1024;
-    snailedMap = normalMapFromHeight(vec2(size), (x, y) =>
-    {
-        const dx = x - size/2 + .5, dy = y - size/2 + .5, radius = Math.hypot(dx, dy)/(size/2);
-        return .5 + .5*Math.sin(radius*150 + Math.atan2(dy, dx)*9)*clamp(radius*5 - .4, 0, 1);
-    }, .5);
-
-    // The plate's finish: perlage, rows of small overlapping circles ground into the metal, each brushed round its
-    // own centre. Every row is half a circle along from the one before, and each circle overlaps its neighbours
-    // like a fish scale, so a point belongs to the last circle laid over it.
-    const tile = 256, across = 4, spacing = tile/across, reach = spacing*.72;
-    perlageMap = normalMapFromHeight(vec2(tile), (x, y) =>
-    {
-        let height = .5, order = -1;
-        for (let row = -1; row <= across; ++row)
-        for (let column = -1; column <= across; ++column)
-        {
-            const cx = (column + (row & 1 ? .5 : 0) + .5)*spacing, cy = (row + .5)*spacing, d = Math.hypot(x - cx, y - cy);
-            // rows repeat every two, so the tile's edges match: order is taken on the wrapped row and column
-            const rank = ((row + across) % across)*across + (column + across) % across;
-            if (d < reach && rank > order)
-                order = rank, height = .5 + .5*Math.sin(d/reach*18)*(1 - .5*d/reach);
-        }
-        return height;
-    }, .35);
-
+    buildFinishes();
     jewelMesh = buildSphere(1, 16, 8, true);
     screwMesh = buildCylinder(1, 1, 20, true);
     slotMesh = buildBox(vec3(1, 1, 1));
 }
 
-// a ruby: deep red that glows a little of itself, with a hard bright highlight
-function setJewel(object)
+// a jewel bearing: theme-matched gemstone with a crisp highlight and slight inner glow
+function setJewel(object, theme = currentTheme)
 {
-    object.color = rgb(.55, .02, .07);
-    object.emissive = .3;
+    const [r, g, b] = theme.jewel;
+    object.color = rgb(r*.75, g*.75, b*.75);
+    object.emissive = .45;
     object.specular = 1;
-    object.shininess = 150;
-    object.reflectivity = .3;
-    object.environment = METALS[1].room;
+    object.shininess = 320;
+    object.reflectivity = .45;
+    object.environment = getMaterialRoom([1, 1, 1], theme);
     object.castShadow = false;
 }
 
-// The upright plate everything stands on: dark metal with its perlage finish, and blued screws round its edge,
+// apply a theme's studio lighting to the sun, ambient, and fill lamps
+function applyThemeLighting(theme)
+{
+    currentTheme = theme;
+    const L = theme.light;
+    render3D.sunColor = rgb(...L.sun);
+    render3D.ambientColor = rgb(...L.amb);
+    if (keyLight) keyLight.color = rgb(...L.key);
+    if (rimLight) rimLight.color = rgb(...L.rim);
+    if (plateObject)
+    {
+        const P = theme.plate;
+        plateObject.color = rgb(...P.tones[0]);
+        plateObject.shininess = P.shine;
+        plateObject.reflectivity = P.reflect;
+        plateObject.environment = getMaterialRoom([.9, .92, .96], theme);
+        plateObject.normalMap = finishMaps[P.finish] || finishMaps.perlage;
+    }
+    for (const s of plateScrews) setMetal(s, theme.screw, theme, 'none');
+}
+
+// The upright plate everything stands on: dark metal with its finish, and themed screws round its edge,
 // each with its slot turned its own way.
 function buildPlate()
 {
-    // the plate runs on well past the gears, so the window is filled with it however the camera drifts
-    const fw = PLATE_W/2 + PLATE_BLEED, fh = PLATE_H/2 + PLATE_BLEED, repeat = 1.7; // world units per tile of the finish
+    const fw = PLATE_W/2 + PLATE_BLEED, fh = PLATE_H/2 + PLATE_BLEED, repeat = 1.7;
     const face = plateObject = new EngineObject3D(vec3(), new Mesh().addQuad(vec3(-fw, -fh, 0), vec3(fw, -fh, 0),
         vec3(fw, fh, 0), vec3(-fw, fh, 0), WHITE, [vec2(0, 0), vec2(2*fw/repeat, 0), vec2(2*fw/repeat, 2*fh/repeat), vec2(0, 2*fh/repeat)]));
     const w = PLATE_W/2, h = PLATE_H/2;
-    face.color = rgb(.06,.06,.072);
     face.castShadow = false;
-    face.specular = .5;
-    face.shininess = 30;
-    face.reflectivity = .13;
-    face.environment = METALS[1].room;
-    face.normalMap = perlageMap;
+    face.specular = .7;
 
-    const random = simRandom(99), blued = METALS.find(metal => metal.name === 'blued');
+    const random = simRandom(99);
     const x = w - SCREW_INSET, y = h - SCREW_INSET;
+    plateScrews.length = 0;
     for (const [sx, sy] of [[-x, -y], [x, -y], [x, y], [-x, y], [0, y], [0, -y], [-x/2, y], [x/2, y], [-x/2, -y], [x/2, -y]])
     {
         const screw = new EngineObject3D(vec3(sx, sy, .035), screwMesh);
         screw.rotation3D = vec3(PI/2, 0, 0);
         screw.scale3D = vec3(SCREW_SIZE, .07, SCREW_SIZE);
-        setMetal(screw, blued);
-        screw.normalMap = undefined;
+        setMetal(screw, currentTheme.screw, currentTheme, 'none');
+        plateScrews.push(screw);
         const slot = new EngineObject3D(vec3(sx, sy, .0705), slotMesh, undefined, rgb(.01,.01,.02));
         slot.rotation3D = vec3(0, 0, random()*PI);
         slot.scale3D = vec3(SCREW_SIZE*.92, SCREW_SIZE*.14, .004);
         slot.castShadow = false;
     }
+    applyThemeLighting(currentTheme);
 }
 
 // The enamel that fills a wheel's sunk web: the web's own front face lifted a hair, as a mesh of its own, so it can
-// have a color and a gloss the metal round it does not.
+// have a color, pattern, and gloss the metal round it does not.
 function inlayData(data)
 {
     const webZ = GEAR_THICK*GEAR_WEB, out = {positions: [], normals: [], uvs: [], indices: []};
     const {positions, normals, uvs} = data;
-    for (let i = 0; i < positions.length/3; i += 4) // the sim makes its meshes four corners at a time
+    for (let i = 0; i < positions.length/3; i += 4)
     {
-        if (normals[i*3+2] < .5 || Math.abs(positions[i*3+2] - webZ) > 1e-6) continue;
+        if (normals[i*3+2] < .95 || Math.abs(positions[i*3+2] - webZ) > 1e-6) continue;
         const base = out.positions.length/3;
         for (let k = i; k < i + 4; ++k)
         {
@@ -1219,14 +1590,21 @@ function inlayData(data)
     return out;
 }
 
-function addInlay(object, mesh, tone)
+const ENAMEL_PATTERNS = [null, 'enamelStar', 'enamelRings', 'enamelStripes'];
+function addInlay(object, mesh, tone, patternId = 0, theme = currentTheme)
 {
-    const [r, g, b] = ENAMEL_TONES[tone], inlay = new EngineObject3D(vec3(), mesh, undefined, rgb(r, g, b));
-    inlay.emissive = .25;
+    const [r, g, b] = theme.enamel[tone % theme.enamel.length];
+    const pat = ENAMEL_PATTERNS[patternId % ENAMEL_PATTERNS.length];
+    const tex = pat && colorMaps[pat];
+    const tile = tex ? new TileInfo(vec2(), tex.size, tex, 0, 0) : undefined;
+    const inlay = new EngineObject3D(vec3(), mesh, tile, rgb(r, g, b));
+    inlay.emissive = theme.enamelEmissive ?? .28;
     inlay.specular = 1;
-    inlay.shininess = 200;
-    inlay.reflectivity = .18;
-    inlay.environment = METALS[1].room;
+    inlay.shininess = 420;
+    inlay.reflectivity = .35;
+    inlay.environment = getMaterialRoom([1, 1, 1], theme);
+    inlay.normalMap = patternId & 1 ? finishMaps.rosette : finishMaps.sunray;
+    inlay.normalScale = .35;
     inlay.castShadow = false;
     object.addChild(inlay);
     return inlay;
@@ -1235,11 +1613,16 @@ function addInlay(object, mesh, tone)
 // dress a gear's object with whatever its part carries
 function addAccent(object, p)
 {
-    if (p.accent === 'engraved') object.normalMap = snailedMap, object.normalScale = 1;
+    if (p.accent === 'engraved')
+    {
+        const fin = partFinish(machine, p.id, partMetal(machine, p.id));
+        object.normalMap = finishMaps[fin];
+        object.normalScale = .85;
+    }
     if (p.accent !== 'enamel') return;
     const key = partKey(p);
     inlayMeshCache.has(key) || inlayMeshCache.set(key, meshFromData(inlayData(gearMeshData(p.teeth, p.style))));
-    addInlay(object, inlayMeshCache.get(key), p.tone);
+    addInlay(object, inlayMeshCache.get(key), p.tone, p.id);
 }
 
 // how far an axle stands out from the plate: past its top gear, or only to the height it was told to stop at
@@ -1301,8 +1684,8 @@ function ensurePartObject(machine, p)
         axle.rotation3D = vec3(PI/2, 0, 0); // the builder's cylinder stands on Y, an axle stands on Z
         axle.rideWith = p.id;               // it comes in with this part
         axle.restZ = height/2;
-        setMetal(axle, METALS[1]);
-        // a ruby on the end of the axle; the axle's own frame has Y along its length
+        setMetal(axle, currentTheme.materials[1 % currentTheme.materials.length], currentTheme, 'none');
+        // a jewel on the end of the axle; the axle's own frame has Y along its length
         const jewel = axle.addChild(new EngineObject3D(vec3(0, height/2, 0), jewelMesh));
         jewel.scale3D = vec3(JEWEL_SIZE, JEWEL_SIZE*.55, JEWEL_SIZE);
         setJewel(jewel);
@@ -1368,7 +1751,7 @@ const LEAVE_SPREAD = .45;          // seconds over which the old machine's parts
 const LEAVE_SPEED = 16;            // how fast they come off toward the camera before they fall
 let rerollBusyUntil = -1, meshEvictAt = Infinity;
 
-function rerollMachine(seed, assembleTime = ASSEMBLE_TIME)
+function rerollMachine(seed, assembleTime = ASSEMBLE_TIME, forceTheme = -1)
 {
     const random = simRandom(seed*17 + 3);
     let wait = DISMANTLE_TIME;
@@ -1408,6 +1791,8 @@ function rerollMachine(seed, assembleTime = ASSEMBLE_TIME)
             }
         partObjects.length = axleObjects.length = beltObjects.length = 0;
     }
+    currentThemeIndex = forceTheme >= 0 ? forceTheme % THEMES.length : pickThemeForSeed(seed, currentThemeIndex);
+    applyThemeLighting(THEMES[currentThemeIndex]);
     machine = generateMachine(seed);
     // the first part appears only once the old machine is well clear in front of the plate
     const born = assemblySchedule(machine, machineTime + wait + DROP_TIME, assembleTime);
@@ -1463,8 +1848,7 @@ function ensureBeltObject(machine, index)
     for (let k = 0; k < count; ++k)
     {
         const stud = band.addChild(new EngineObject3D(vec3(), studMesh));
-        setMetal(stud, METALS[0]);
-        stud.normalMap = undefined;
+        setMetal(stud, currentTheme.materials[0], currentTheme, 'none');
         studs.push(stud);
     }
     return beltObjects[index] = {band, mesh, studs, path, spacing: path.length/count};
@@ -1504,7 +1888,7 @@ function snapBelts(id)
         for (let k = 0; k < 40; ++k)
         {
             const [x, y] = beltAt(belt.path, belt.path.length*random());
-            spawnDust(METALS[0], x, y, z, b.layer, random()*2*PI, random);
+            spawnDust(currentTheme.materials[0], x, y, z, b.layer, random()*2*PI, random);
         }
         belt.band.destroy();
         belt.mesh.dispose();
@@ -1541,10 +1925,10 @@ function shatterPart(id)
             const o = new EngineObject3D(vec3(p.x, p.y, z), mesh);
             o.rotation3D = vec3(0, 0, angle);
             setMetal(o, metal);
-            if (p.accent === 'engraved') o.normalMap = snailedMap;
+            if (p.accent === 'engraved') o.normalMap = finishMaps[partFinish(machine, p.id, metal)], o.normalScale = 1.2;
             // an enamelled wheel's pieces keep their enamel
             const inlay = p.accent === 'enamel' && meshFromData(inlayData(data));
-            inlay && addInlay(o, inlay, p.tone);
+            inlay && addInlay(o, inlay, p.tone, p.id);
             shards.push({o, mesh, inlay, vx: sector.vx, vy: sector.vy, vz: sector.vz, spin: sector.spin, life: 6});
         }
         // dust along the break
@@ -1707,22 +2091,17 @@ function updatePost()
 
 function buildLights()
 {
-    for (const metal of METALS)
-        metal.room = makeCubeMap(64, d => roomColor(d, metal.tint));
     // the key light casts the shadows that let one layer read against the next
     render3D.sunDirection = vec3(-.5, .55, 1);
-    render3D.sunColor = rgb(.5, .47, .42);
-    render3D.ambientColor = rgb(.07,.07,.09);
-    buildBrushedMap();
     render3D.shadows = true;
     render3D.shadowMapSize = 4096;
     render3D.shadowRange = 30;
     render3D.shadowCenter = vec3(0, 0, 1);
     render3D.shadowBias = .0008;
-    // two small lamps close in, for glints that travel over the teeth as they turn
-    new Light3D(vec3(-8, 5, 6), 24, rgb(1, .82, .6), 1.3);
-    new Light3D(vec3(9, -4, 4), 15, rgb(.55, .7, 1), .7);
-    shatterLight = new Light3D(vec3(), 7, rgb(1, .9, .7), 0);
+    // two studio lamps covering both sides of the plate so glints sweep cleanly across every gear
+    keyLight = new Light3D(vec3(-9, 5, 8), 32, rgb(1, .84, .62), 1.6);
+    rimLight = new Light3D(vec3(9, -4, 7), 28, rgb(.55, .72, 1), 1.2);
+    shatterLight = new Light3D(vec3(), 8, rgb(1, .9, .7), 0);
     dustMesh = buildBox(vec3(1, 1, .35));
     studMesh = buildBox(vec3(.07, BAND_THICK + .03, BAND_FRONT - BAND_BACK + .02));
 }
@@ -1734,10 +2113,13 @@ function gameInit()
     buildLights();
     buildAccents();
     buildEscapementMeshes();
-    buildPlate();
-    // ?seed=7 asks for one machine by number
+    // ?seed=7 asks for one machine by number, ?theme=anodized or 0..7 selects a palette
     const asked = +new URLSearchParams(location.search).get('seed');
-    machine = generateMachine(asked || (cinematicMode ? CINE_SEED_A : recordMode ? 1 : 1 + Math.floor(Math.random()*1e6)));
+    const seed = asked || (cinematicMode ? CINE_SEED_A : recordMode ? 1 : 1 + Math.floor(Math.random()*1e6));
+    currentThemeIndex = pickThemeForSeed(seed, -1);
+    currentTheme = THEMES[currentThemeIndex];
+    buildPlate();
+    machine = generateMachine(seed);
     if (cinematicMode) cineData = cineAnchors(machine, generateMachine(CINE_SEED_B), 21);
     buildMachineObjects(machine);
     buildPost();
@@ -1756,6 +2138,10 @@ function gameUpdate()
         if (keyWasPressed('KeyH')) hudVisible = !hudVisible;
         if (keyWasPressed('Space')) slowMo = !slowMo;
         if (keyWasPressed('KeyF')) toggleFreeCam();
+        // keys 1-8 jump straight to a specific theme
+        for (let k = 0; k < THEMES.length && k < 9; ++k)
+            if (keyWasPressed('Digit' + (k + 1)))
+                rerollMachine(1 + Math.floor(Math.random()*1e6), ASSEMBLE_TIME, k);
         if (freeCam) updateFreeCam();
         else if (mouseWasPressed(0)) clickGear();
         // a new machine: right click, R, or a tap with two fingers

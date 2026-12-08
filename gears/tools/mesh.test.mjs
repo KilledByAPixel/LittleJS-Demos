@@ -85,8 +85,8 @@ for (const [teeth, style] of [[40, 'solid'], [40, 'spokes'], [72, 'holes']])
     const {positions} = gearMeshData(teeth, style);
     const levels = new Set;
     for (let i = 2; i < positions.length; i += 3) levels.add(Math.round(positions[i]*1e6)/1e6);
-    check(levels.size === 4 && levels.has(0) && levels.has(GEAR_THICK) && Math.max(...levels) > GEAR_THICK,
-        `${teeth} ${style}: back, sunk web, rim and raised hub (${[...levels].sort().join(' ')})`);
+    check(levels.size >= 4 && levels.has(0) && levels.has(GEAR_THICK) && Math.max(...levels) > GEAR_THICK,
+        `${teeth} ${style}: back, sunk web, rim, beveled lip and raised hub (${[...levels].sort().join(' ')})`);
 }
 
 // the teeth of the mesh are the teeth of the profile
