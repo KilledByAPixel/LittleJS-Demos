@@ -7,15 +7,16 @@ Each demo is a self-contained folder with its own copy of the engine, so it runs
 
 ### [Clockwork](https://killedbyapixel.github.io/LittleJS-Demos/gears/)
 
-A machine of gears in the manner of an old watch movement, in LittleJS 3D, made up fresh from a seed every time. Brass, steel and rose gold wheels turn on four layers, each driven by the one before it back to a single drive: teeth mesh, speeds follow tooth counts, and nothing touches that should not. Belts carry the drive across gaps, and an escapement ticks beside a balance wheel and its hairspring.
+A machine of gears in the manner of an old watch movement, in LittleJS 3D, made up fresh from a seed every time, each one in a look of its own: classic brass, black and gold, blued steel, anodized colours, copper and verdigris, heat-tinted titanium, ivory and gold, or glowing embers, on a plate cut into finished panels with engraved markings. Two to four mainspring barrels each drive their own section on four layers, and every mesh is true: teeth seat, speeds follow tooth counts, and nothing touches that should not. Among the wheels turn a planetary set, a Geneva drive stepping its star round, belts, and an escapement ticking beside its balance wheel.
 
-- **Click**: shatter a gear, and everything it was driving winds down
-- **Right click** or **R** (two finger tap on a touch screen): a new machine, which builds itself outward from its drive
+- **Click**: break whatever is under the cursor: gears shatter and what they drove winds down, a motor stops its whole section, the planetary set and the escapement come apart, belts snap, and screws and the pegs left behind pop out; the bare plate throws a spark. Once nothing turns, a new machine builds itself
+- **Right click** or **R** (two finger tap on a touch screen): a new machine, which builds itself outward from its motors
+- **1** to **8**: a new machine in one of the eight looks
 - **F**: free camera (WASD to move, drag to look, Q/E down and up, Shift faster)
 - **Space**: slow motion
 - **H**: hide the text
 
-Add `?cinematic` to the URL to play the 30 second sequence from the video, or `?seed=68` to ask for one machine by number.
+Add `?cinematic` to the URL to play the 30 second sequence from the video, `?seed=11` to ask for one machine by number, or `?theme=midnight` for one of the looks.
 
 Source: [gears/index.html](gears/index.html)
 
