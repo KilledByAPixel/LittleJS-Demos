@@ -57,7 +57,7 @@ for (let seed = 1; seed <= 20; ++seed)
             {
                 ++bigSeen;
                 if (!(s.vz > 0)) fail('a flying piece leaves toward the camera', seed);
-                if (!(s.rMin >= 0 && s.rMin < (p.kind === 'pulley' ? p.r : gearRootR(p.teeth)))) fail('a flying piece has metal left', seed);
+                if (!(s.rMin >= 0 && s.rMin < (p.kind === 'gear' ? gearRootR(p.teeth) : p.r))) fail('a flying piece has metal left', seed);
                 if (s.rMin) ++cutSeen;
                 // nothing stands in front of it anywhere it was sampled: checked here the plain way
                 for (const r of [Math.max(s.rMin, AXLE_R*1.5), p.outerR*.5, p.outerR])

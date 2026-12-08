@@ -125,6 +125,7 @@ function machineFits(machine, x, y, outerR, layer, axleId, meshId)
     {
         if (q.axle === axleId) continue;
         const d = Math.hypot(x - q.x, y - q.y);
+        if (q.reach && q.reach.layer === layer && q.id !== meshId && d < outerR + q.reach.r + PART_CLEARANCE) return false;
         // nothing is built in front of an escapement: it is there to be seen
         if (q.layer < layer && q.kind !== 'gear' && q.kind !== 'pulley' && d < outerR + q.outerR) return false;
         if (q.layer === layer ? q.id !== meshId && d < outerR + q.outerR + PART_CLEARANCE :
@@ -248,6 +249,29 @@ function generateMachine(seed, target = PART_TARGET)
         }
     };
 
+    // A Geneva drive: its driver disc on the axle of a gear of the layer below, its star GENEVA_C off on the layer in
+    // front, wherever the disc, the star and the circle the pin sweeps all fit. Nothing may enter that circle later.
+    const geneva = (below, layer) =>
+    {
+        const slots = 4 + Math.floor(random()*3), {R, Rd, So} = genevaDims(slots);
+        const candidates = below.filter(q => q.kind === 'gear' && Math.abs(q.ratio) <= 1.8 && axles[q.axle].topLayer === q.layer);
+        for (let tries = 0; tries < 30 && candidates.length; ++tries)
+        {
+            const q = candidates[Math.floor(random()*candidates.length)], alpha = random()*2*Math.PI;
+            const sx = q.x + GENEVA_C*Math.cos(alpha), sy = q.y + GENEVA_C*Math.sin(alpha);
+            if (!machineFits(machine, q.x, q.y, Rd, layer, q.axle, -1) ||
+                !machineFits(machine, q.x, q.y, R + GENEVA_PIN + .05, layer + 1, q.axle, -1) ||
+                !machineFits(machine, sx, sy, So, layer + 1, -1, -1))
+                continue;
+            const driver = place({kind: 'genevaDriver', teeth: 0, r: Rd, outerR: Rd, style: 'solid', accent: 'none', tone: 0,
+                parent: q.id, link: 'axle', alpha: 0, ratio: q.ratio, phase: random()*2*Math.PI, slots,
+                reach: {layer: layer + 1, r: R + GENEVA_PIN + .05}}, q.x, q.y, layer, q.axle);
+            place({kind: 'genevaStar', teeth: 0, r: So, outerR: So, style: 'solid', accent: 'none', tone: 0,
+                parent: driver.id, link: 'geneva', alpha, ratio: q.ratio/slots, phase: 0, slots}, sx, sy, layer + 1, -1);
+            return true;
+        }
+    };
+
     // The escapement: an escape wheel on the axle of a slow, small gear of the layer below, with its fork and
     // balance wheel set out in a line from it, wherever all three fit. The slowest gears are tried first.
     const escapement = (below, layer) =>
@@ -315,6 +339,8 @@ function generateMachine(seed, target = PART_TARGET)
             }
         // then the escapement, while its layer is still nearly empty and there is room for it
         if (layer && !parts.some(p => p.kind === 'escape') && parts.length < target - 3 && escapement(below, layer)) count += 3;
+        // and a Geneva drive, its driver on this layer and its star on the next
+        if (layer && layer < LAYER_COUNT - 1 && !parts.some(p => p.kind === 'genevaStar') && parts.length < target - 2 && geneva(below, layer)) ++count;
         // Sections grow evenly: most of the time the smallest one is grown, so no motor ends up driving the whole
         // machine and another nothing. A section that has run out of room is given up on after a while.
         const size = machine.sections.map((_, k) => parts.filter(p => p.section === k).length), stuck = size.map(() => 0);
@@ -414,6 +440,8 @@ function machineAngle(machine, id, t)
 {
     const p = machine.parts[id], from = p.bornAt - SEAT_LEAD;
     // a fork or a balance wheel is moved by its escape wheel, whatever that is doing
+    if (p.link === 'geneva')
+        return p.alpha + genevaStarAngle(machineAngle(machine, p.parent, t) - p.alpha, p.slots);
     if (p.link === 'escapement')
     {
         // a balance wheel is kicked by its fork: with the fork broken it stops where it was
@@ -429,7 +457,7 @@ function machineAngle(machine, id, t)
 function machineSpeed(machine, id, t)
 {
     const p = machine.parts[id];
-    if (p.link === 'escapement') // no tidy formula for these: the slope of the angle, measured
+    if (p.link === 'escapement' || p.link === 'geneva') // no tidy formula for these: the slope of the angle, measured
         return (machineAngle(machine, id, t + 1e-5) - machineAngle(machine, id, t - 1e-5))/2e-5;
     return t < p.bornAt - SEAT_LEAD ? 0 : p.ratio*groupSpeed(machine, p.group, t);
 }
@@ -753,16 +781,19 @@ function ringMeshData(samples, radiiAt, heights, uvScale, a0, a1, rMin)
             // inner wall (axle hole or rMin cut)
             quad(p[0][0]*c, p[0][0]*s, z0, last[0][0]*lastC, last[0][0]*lastS, z0,
                  last[0][0]*lastC, last[0][0]*lastS, last[0][1], p[0][0]*c, p[0][0]*s, p[0][1]);
+            // where an opening runs right out to the rim, as a Geneva star's slot does, the metal past it has no width:
+            // its two walls would stand on the same spot facing each other, so neither is made
+            const outerGone = last[8][0] - last[4][0] < 1e-9 && p[8][0] - p[4][0] < 1e-9;
             // opening walls (where the window has width)
             if (last[4][0] - last[3][0] > 1e-9 || p[4][0] - p[3][0] > 1e-9)
             {
                 quad(last[3][0]*lastC, last[3][0]*lastS, z0, p[3][0]*c, p[3][0]*s, z0,
                      p[3][0]*c, p[3][0]*s, p[3][1], last[3][0]*lastC, last[3][0]*lastS, last[3][1]);
-                quad(p[4][0]*c, p[4][0]*s, z0, last[4][0]*lastC, last[4][0]*lastS, z0,
+                outerGone || quad(p[4][0]*c, p[4][0]*s, z0, last[4][0]*lastC, last[4][0]*lastS, z0,
                      last[4][0]*lastC, last[4][0]*lastS, last[4][1], p[4][0]*c, p[4][0]*s, p[4][1]);
             }
             // outer wall (teeth / rim edge)
-            quad(last[8][0]*lastC, last[8][0]*lastS, z0, p[8][0]*c, p[8][0]*s, z0,
+            outerGone || quad(last[8][0]*lastC, last[8][0]*lastS, z0, p[8][0]*c, p[8][0]*s, z0,
                  p[8][0]*c, p[8][0]*s, p[8][1], last[8][0]*lastC, last[8][0]*lastS, last[8][1]);
         }
         else if (!whole) cap(c, s, p, false);
@@ -1175,6 +1206,81 @@ function machinePickAny(machine, ox, oy, oz, dx, dy, dz, t = Infinity)
     return best;
 }
 
+// THE GENEVA DRIVE. A pin on a driver disc comes round once a turn, drops into one of the slots of a star on the layer
+// in front, turns the star on by one slot, and leaves; the star then waits, still, until the pin comes round again.
+// Stop-start motion from a wheel turning steadily, and exact: the star is at the angle the pin's slot puts it at.
+// The driver rides the axle of a train gear; the star stands GENEVA_C from it on its own axle and drives nothing.
+// Seen in the star's frame with the driver along -x, the driver's pin is at angle phi from the line of centres. It
+// is in a slot while |phi| < pi/2 - pi/slots, and there the star's angle follows the pin; outside, it holds.
+const GENEVA_C = 2.4;              // from the driver's middle to the star's
+const GENEVA_PIN = .1;             // the pin's radius
+const GENEVA_CLEAR = .05;          // play round the pin in its slot and past the star's cut arcs
+
+function genevaDims(slots)
+{
+    const R = GENEVA_C*Math.sin(Math.PI/slots);  // the pin's radius on the driver: it enters a slot head on
+    return {R, So: GENEVA_C*Math.cos(Math.PI/slots) + .06, Sb: GENEVA_C - R - GENEVA_PIN - GENEVA_CLEAR,
+        Rc: R + GENEVA_PIN + GENEVA_CLEAR, Rd: R + GENEVA_PIN + .1};
+}
+
+// the star's angle for a driver turned phi past the line of centres, counting every turn it has made before
+function genevaStarAngle(phi, slots)
+{
+    const turn = Math.round(phi/(2*Math.PI)), local = phi - turn*2*Math.PI, beta = Math.PI/2 - Math.PI/slots;
+    const {R} = genevaDims(slots);
+    let g;
+    if (local <= -beta) g = Math.PI/slots;
+    else if (local >= beta) g = -Math.PI/slots;
+    else g = Math.atan2(R*Math.sin(local), R*Math.cos(local) - GENEVA_C) - Math.PI*Math.sign(Math.sin(local) || 1);
+    // atan2 lands either side of ±pi; bring it to the small angle it is
+    g = g - 2*Math.PI*Math.round(g/(2*Math.PI));
+    return -turn*2*Math.PI/slots + g;
+}
+
+// The star's shape, as the wheel builder takes it: at each angle in its own frame, solid from the axle out to the
+// bottom of a slot, open across the slot, and solid again out to the outline. Slots point from the middle out along
+// pi + k*2pi/slots, so slot 0 faces the driver when the star is at rest at angle 0. Between slots the outline is cut
+// back in an arc round where the driver stands, so the pin sweeps past it.
+function genevaRadii(slots)
+{
+    const {So, Sb, Rc} = genevaDims(slots), step = 2*Math.PI/slots, w = GENEVA_PIN + GENEVA_CLEAR;
+    return a =>
+    {
+        const toSlot = a - Math.PI - Math.round((a - Math.PI)/step)*step;
+        const toGap = a - Math.PI - step/2 - Math.round((a - Math.PI - step/2)/step)*step;
+        // the cut arc: how far out the metal reaches before the driver's circle
+        const sg = GENEVA_C*Math.sin(toGap), cg = GENEVA_C*Math.cos(toGap);
+        // (past the circle's side the cut is taken as its nearest point, so the outline runs on without a step)
+        const outline = Math.max(Sb + .02, Math.min(So, cg - Math.sqrt(Math.max(Rc*Rc - sg*sg, 0))));
+        const side = Math.abs(Math.sin(toSlot)) > 1e-9 ? w/Math.abs(Math.sin(toSlot)) : Infinity;
+        const open = Math.abs(toSlot) < Math.PI/2 && side > Sb ? Math.min(side, outline) : Sb;
+        return [AXLE_R, .2, Sb, open, open, Math.max(outline, open)];
+    };
+}
+
+function genevaStarMeshData(slots, a0 = 0, a1 = 2*Math.PI, rMin = 0)
+{
+    const angles = [], step = 2*Math.PI/slots, w = GENEVA_PIN + GENEVA_CLEAR, {So, Sb} = genevaDims(slots);
+    for (let k = 0; k < 360; ++k) angles.push(k*2*Math.PI/360);
+    for (let k = 0; k < slots; ++k)
+        for (let r = Sb; r <= So + .1; r += .05)
+        {
+            const d = Math.asin(Math.min(1, w/r));
+            angles.push(Math.PI + k*step - d, Math.PI + k*step + d);
+        }
+    return ringMeshData(sectorSamples(angles, a0, a1), genevaRadii(slots), [GEAR_THICK, GEAR_THICK, GEAR_THICK, GEAR_THICK],
+        .5/So, a0, a1, rMin);
+}
+
+function genevaDriverMeshData(slots, a0 = 0, a1 = 2*Math.PI, rMin = 0)
+{
+    const {Rd} = genevaDims(slots), angles = [];
+    for (let k = 0; k < 96; ++k) angles.push(k*2*Math.PI/96);
+    const web = GEAR_THICK*GEAR_WEB;
+    return ringMeshData(sectorSamples(angles, a0, a1), () => [AXLE_R, .28, Rd*.5, Rd*.5, Rd - .12, Rd],
+        [GEAR_THICK + GEAR_BOSS, web, web, GEAR_THICK], .5/Rd, a0, a1, rMin);
+}
+
 // SIM END
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -1186,7 +1292,7 @@ function machinePickAny(machine, ox, oy, oz, dx, dy, dz, t = Infinity)
 // drive while the camera follows the spread, and pulls back to show the whole of it for the end card.
 
 const CINE_LENGTH = 30, CINE_END_CARD = 27;
-const CINE_SEED_A = 7, CINE_SEED_B = 10; // picked by eye: a big wheel to break in the middle of one, the other handsome whole
+const CINE_SEED_A = 11, CINE_SEED_B = 10; // picked by eye: a big wheel to break in the middle of one, the other handsome whole
 const CINE_BREAK_AT = 13;          // the gear shatters
 const CINE_REROLL_AT = 17;         // the first machine starts to leave
 const CINE_ASSEMBLE = 6;           // seconds the second one takes to build
@@ -1619,11 +1725,13 @@ function buildFinishes()
 function partMeshData(p, a0, a1, rMin)
 {
     return p.kind === 'pulley' ? pulleyMeshData(p.r, a0, a1, rMin) : p.kind === 'escape' ? escapeMeshData(a0, a1, rMin) :
-        p.kind === 'fork' ? forkMeshData() : p.kind === 'balance' ? balanceMeshData() : gearMeshData(p.teeth, p.style, a0, a1, rMin);
+        p.kind === 'fork' ? forkMeshData() : p.kind === 'balance' ? balanceMeshData() :
+        p.kind === 'genevaStar' ? genevaStarMeshData(p.slots, a0, a1, rMin) : p.kind === 'genevaDriver' ? genevaDriverMeshData(p.slots, a0, a1, rMin) :
+        gearMeshData(p.teeth, p.style, a0, a1, rMin);
 }
 
 // gears of one tooth count and style share a mesh; a pulley's is its own, by its size
-function partKey(p) { return p.kind === 'pulley' ? 'pulley' + p.r : p.kind === 'gear' ? p.teeth + p.style : p.kind; }
+function partKey(p) { return p.kind === 'pulley' ? 'pulley' + p.r : p.kind === 'gear' ? p.teeth + p.style : p.kind + (p.slots || ''); }
 function partMesh(p)
 {
     const key = partKey(p);
@@ -2036,9 +2144,20 @@ function partZ(p) { return layerZ(p.layer) + (p.kind === 'balance' ? BALANCE_LIF
 // The escapement's own trimmings. A fork carries a ruby pallet at the end of each arm, set inside the arm's width so
 // it reaches no further than the arm does. A balance wheel has its hairspring, a fine blued spiral lying just over
 // it, which is not fixed to it: it turns half as far as the wheel and draws in and lets out as the wheel swings.
-let springMesh, palletMesh, mainspringMesh;
+let springMesh, palletMesh, mainspringMesh, pinMesh;
 function addEscapementTrim(o, p)
 {
+    if (p.kind === 'genevaDriver')
+    {
+        const {R} = genevaDims(p.slots), height = LAYER_GAP + GEAR_THICK*.9;
+        const pin = o.addChild(new EngineObject3D(vec3(R, 0, GEAR_THICK + height/2 - .02), pinMesh));
+        pin.rotation3D = vec3(PI/2, 0, 0);
+        pin.scale3D = vec3(1, height, 1);
+        setMetal(pin, currentTheme.screw, currentTheme, 'none');
+        const cap = pin.addChild(new EngineObject3D(vec3(0, .5, 0), jewelMesh));
+        cap.scale3D = vec3(.16, .03, .16);
+        setJewel(cap);
+    }
     // a motor: its mainspring coiled in the barrel's sunk web, turning with it, and a jewel at its hub that glows, so
     // it is plain where the power comes from
     if (p.motor)
@@ -2087,6 +2206,7 @@ function buildEscapementMeshes()
     }
     mainspringMesh = buildRibbon(coil, .016, WHITE, false, vec3(0, 0, 1));
     palletMesh = buildBox(vec3(.09, FORK_HALF*2 - .012, FORK_THICK + .012));
+    pinMesh = buildCylinder(GENEVA_PIN*2*.95, 1, 14, true);
 }
 
 // A part's object, and its axle's with the first part to stand on it, are made when the part is about to come into
