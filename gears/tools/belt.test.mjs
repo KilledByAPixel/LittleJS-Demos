@@ -1,7 +1,7 @@
 // Belts: the path a band takes round two pulleys, and the pulleys' own meshes.
 import {loadBlock, check, done} from './block.mjs';
 
-const {beltPath, beltAt, pulleyMeshData, GEAR_THICK, GEAR_BOSS, AXLE_R, PULLEY_LIP} = loadBlock('SIM');
+const {beltPath, beltAt, pulleyMeshData, generateMachine, segmentDistance, GEAR_THICK, GEAR_BOSS, AXLE_R, PULLEY_LIP} = loadBlock('SIM');
 
 // three paths worked out by hand: two arcs and two straight runs
 const TWO_PI = 2*Math.PI;
@@ -76,5 +76,15 @@ for (const [a0, a1] of [[0, TWO_PI], [1, 2.4]])
     check(open === 0 && volume > 0, `pulley ${r} ${a1 - a0 > 6 ? 'whole' : 'sector'}: a closed solid (${open} loose edges)`);
     check(inside && seat > 8 && flange > 8, `pulley ${r}: a seat for the belt with a flange behind it and nothing in front`);
 }
+
+// no band runs through the circle a Geneva pin sweeps on its layer (seeds 2354 and 2695 once had one)
+let crossings = [], pairs = 0;
+for (let seed = 1; seed <= 3000; ++seed)
+{
+    const m = generateMachine(seed);
+    for (const q of m.parts) if (q.reach) for (const b of m.belts)
+        if (b.layer === q.reach.layer && ++pairs && segmentDistance(q.x, q.y, b.x1, b.y1, b.x2, b.y2) < q.reach.r + b.reach) crossings.push(seed);
+}
+check(!crossings.length && pairs > 50, `no band crosses a Geneva pin's sweep (${pairs} on one layer, crossings in seeds ${crossings.slice(0, 6).join(', ') || 'none'})`);
 
 done('belt');

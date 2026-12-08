@@ -164,6 +164,8 @@ function beltClear(machine, x1, y1, x2, y2, reach, layer, driverAxle)
         const d = segmentDistance(q.x, q.y, x1, y1, x2, y2);
         if (q.layer === layer ? d < q.outerR + reach + PART_CLEARANCE : q.layer > layer && d < q.outerR + reach)
             return false;
+        // the circle a Geneva pin sweeps on the layer in front of its disc is kept as clear as a part would be
+        if (q.reach && q.reach.layer === layer && d < q.reach.r + reach + PART_CLEARANCE) return false;
     }
     for (const a of machine.axles)
         if (a.id !== driverAxle && a.topLayer >= layer && segmentDistance(a.x, a.y, x1, y1, x2, y2) < AXLE_R + reach + PART_CLEARANCE)
