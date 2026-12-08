@@ -17,17 +17,17 @@ check(a.belts.length > 0 || b.belts.length > 0, 'a belt is in the film');
 
 // the break
 const target = cinematicBreakTarget(a), part = a.parts[target];
-check(part && part.alive && part.kind === 'gear' && part.parent !== -1, 'the break target is a gear, and not the drive');
-const share = machineSubtree(a, target).length/a.parts.length;
-check(share >= .25 && share <= .45, `breaking it stops between a quarter and 45% of the machine (${(share*100).toFixed(0)}%)`);
+check(part && part.alive && part.kind === 'gear', 'the break target is a gear');
+const share = (machineSubtree(a, target).length + 1)/a.parts.length;
+check(share >= .25 && share <= .55, `breaking it stops between a quarter and 55% of the machine (${(share*100).toFixed(0)}%)`);
 check(!machineCoveredAt(a, part.x, part.y, part.layer), 'nothing stands in front of it');
 check(cinematicBreakTarget(generateMachine(CINE_SEED_A)) === target, 'the same target every time');
-// and on any machine it gives a living gear, never the drive
+// and on any machine it gives a living gear
 let always = true;
 for (let seed = 1; seed <= 60; ++seed)
 {
     const m = generateMachine(seed), p = m.parts[cinematicBreakTarget(m)];
-    if (!p || p.kind !== 'gear' || p.parent === -1) always = false;
+    if (!p || p.kind !== 'gear') always = false;
 }
 check(always, 'every machine has something to break');
 

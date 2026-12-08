@@ -87,11 +87,16 @@ for (let seed = 1; seed <= 20; ++seed)
         if (!seated(m, 6)) fail('teeth stay seated after a second break', seed);
     }
 
-    // the drive: everything else winds down
-    const d = generateMachine(seed);
-    if (machineBreak(d, 0, 2).length !== d.parts.length - 1) fail('breaking the drive cuts everything loose', seed);
+    // a motor: its own section winds down, every other section runs on exactly as it was
+    const d = generateMachine(seed), speeds = d.parts.map(p => machineSpeed(d, p.id, 30));
+    const section = d.parts.filter(p => p.section === 0 && p.id).length;
+    if (machineBreak(d, 0, 2).length !== section) fail('breaking a motor cuts loose its section', seed);
     for (const p of d.parts)
-        if (p.id && Math.abs(machineSpeed(d, p.id, 30)) > (p.link === 'escapement' ? 1e-2 : 1e-3)) fail('breaking the drive stops the machine', seed);
+    {
+        if (!p.id) continue;
+        if (p.section === 0 && Math.abs(machineSpeed(d, p.id, 30)) > (p.link === 'escapement' ? 1e-2 : 1e-3)) fail('breaking a motor stops its section', seed);
+        if (p.section !== 0 && p.link !== 'escapement' && machineSpeed(d, p.id, 30) !== speeds[p.id]) fail('other sections run on', seed);
+    }
 
     // every part, one at a time, in both orders
     for (const reverse of [false, true])

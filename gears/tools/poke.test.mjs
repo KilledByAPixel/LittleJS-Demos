@@ -2,7 +2,7 @@
 // bare plate. And everything an escapement is made of can be broken.
 import {loadBlock, check, done} from './block.mjs';
 
-const {generateMachine, machinePickAny, machineBreak, machineAngle, axleTop, layerZ, GEAR_THICK} = loadBlock('SIM');
+const {segmentDistance, generateMachine, machinePickAny, machineBreak, machineAngle, axleTop, layerZ, GEAR_THICK} = loadBlock('SIM');
 
 const fails = {};
 const fail = (label, seed) => (fails[label] ||= []).push(seed);
@@ -26,7 +26,8 @@ for (let seed = 1; seed <= 30; ++seed)
     if (!p) fail('parts are still picked', seed);
 
     // break every part on one axle: its peg is left, and can be picked
-    const axle = m.axles.find(a => m.parts.filter(q => q.axle === a.id).every(q => !m.parts.some(o => o.layer > q.layer && Math.hypot(o.x - a.x, o.y - a.y) < o.outerR + .2)));
+    const axle = m.axles.find(a => m.parts.filter(q => q.axle === a.id).every(q => !m.parts.some(o => o.layer > q.layer && Math.hypot(o.x - a.x, o.y - a.y) < o.outerR + .2)) &&
+        !m.belts.some(b => segmentDistance(a.x, a.y, b.x1, b.y1, b.x2, b.y2) < b.reach + .2));
     if (axle)
     {
         for (const q of m.parts) if (q.axle === axle.id) machineBreak(m, q.id, 1);

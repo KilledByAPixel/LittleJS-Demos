@@ -65,7 +65,7 @@ function inspect(data, teeth, label, a0, a1)
 for (const teeth of [12, 24, 72])
 {
     const volumes = {};
-    for (const style of ['solid', 'spokes', 'holes', 'crescent'])
+    for (const style of ['solid', 'spokes', 'holes', 'crescent', 'barrel'])
     {
         volumes[style] = inspect(gearMeshData(teeth, style), teeth, `${teeth} ${style}`, 0, 2*Math.PI);
         const sector = inspect(gearMeshData(teeth, style, 1, 2), teeth, `${teeth} ${style} sector`, 1, 2);

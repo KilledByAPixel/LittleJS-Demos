@@ -102,6 +102,7 @@ const DRIVE_SPEED = 1.2;           // radians a second, the one speed everything
 const TOOTH_RATE_MAX = 20;         // teeth a second past a point: faster than this strobes at 60 frames a second
 const RATIO_MIN = .12;             // slower than this share of the drive's speed and a gear looks stuck
 const PART_TARGET = 70;
+const MOTORS_MIN = 2, MOTORS_MAX = 4; // independent sections, each with its own motor
 const STACK_CHANCE = .38;          // how often a new gear goes on top of an old one instead of beside it
 const LAYER_SHARE = [.36, .28, .21, .15]; // the share of a machine each layer holds, thinning toward the front
 // the most teeth a wheel may have on each layer: the front layers stay small and open so the ones under them show
@@ -199,7 +200,8 @@ function generateMachine(seed, target = PART_TARGET)
     {
         if (axle < 0) axle = axles.push({id: axles.length, x, y, topLayer: layer}) - 1;
         else axles[axle].topLayer = layer;
-        parts.push({id: parts.length, ...part, layer, x, y, axle, group: 0, alive: true});
+        const section = part.parent >= 0 ? parts[part.parent].section : part.section;
+        parts.push({id: parts.length, ...part, section, layer, x, y, axle, group: 0, alive: true});
         return parts[parts.length - 1];
     };
     const add = (teeth, x, y, layer, axle, parent, link, alpha, ratio, phase) => place({kind: 'gear', teeth,
@@ -274,7 +276,23 @@ function generateMachine(seed, target = PART_TARGET)
         }
     };
 
-    add(between(36, 52), (random() - .5)*6, (random() - .5)*3, 0, -1, -1, 'drive', 0, 1, random()*2*Math.PI);
+    // The motors: two to four of them, each the root of its own section, which never meshes with another, so a
+    // break in one leaves the others running. Each sits in its own part of the plate, and turns at its own speed,
+    // one way or the other. A motor is a mainspring barrel: a big toothed drum.
+    machine.sections = [];
+    const motors = MOTORS_MIN + Math.floor(random()*(MOTORS_MAX - MOTORS_MIN + 1));
+    for (let k = 0, tries = 0; k < motors && tries < 400; ++tries)
+    {
+        // spread them out: the k-th motor in the k-th slice of the plate, left to right
+        const teeth = between(40, 56), outer = gearOuterR(teeth), slice = PLATE_W/motors;
+        const x = -PLATE_W/2 + slice*(k + .2 + .6*random()), y = (random() - .5)*(PLATE_H - 2*outer - 1);
+        if (!machineFits(machine, x, y, outer + .4, 0, -1, -1)) continue;
+        const speed = (random() < .5 ? -1 : 1)*(.6 + .7*random());
+        machine.sections.push({speed});
+        add(teeth, x, y, 0, -1, -1, 'drive', 0, speed, random()*2*Math.PI);
+        Object.assign(parts[parts.length - 1], {section: k, motor: true, style: 'barrel', accent: 'none', tone: 0});
+        ++k;
+    }
 
     // One layer at a time, from the plate up. A layer is filled by meshing gears across it, then the next is
     // started by stacking gears on the axles of the one below and spreads the same way. Building upward is what
@@ -295,20 +313,28 @@ function generateMachine(seed, target = PART_TARGET)
             }
         // then the escapement, while its layer is still nearly empty and there is room for it
         if (layer && !parts.some(p => p.kind === 'escape') && parts.length < target - 3 && escapement(below, layer)) count += 3;
+        // Sections grow evenly: most of the time the smallest one is grown, so no motor ends up driving the whole
+        // machine and another nothing. A section that has run out of room is given up on after a while.
+        const size = machine.sections.map((_, k) => parts.filter(p => p.section === k).length), stuck = size.map(() => 0);
         for (let failed = 0; count < quota && parts.length < target && failed < GROW_PATIENCE;)
         {
-            let placed;
-            const q = below.length && below[Math.floor(random()*below.length)];
+            let placed, section = -1;
+            if (random() < .7)
+                for (let k = 0; k < size.length; ++k)
+                    if (stuck[k] < 60 && (section < 0 || size[k] < size[section])) section = k;
+            const mine = list => section < 0 ? list : list.filter(p => p.section === section);
+            const belowHere = mine(below), hereHere = mine(here);
+            const q = belowHere.length && belowHere[Math.floor(random()*belowHere.length)];
             if (q && q.kind === 'gear' && layer < LAYER_COUNT - 1 && machine.belts.length < BELT_MAX &&
                 parts.length < target - 1 && random() < BELT_CHANCE)
                 belt(q, layer) && (count += 2, failed = 0);
-            else if (q && (!here.length || random() < STACK_CHANCE))
+            else if (q && (!hereHere.length || random() < STACK_CHANCE))
                 placed = stack(q, layer);
-            else if (here.length)
+            else if (hereHere.length)
             {
                 // beside a gear of this layer, leaning toward the newer ones so the layer reaches outward. The tooth
                 // count decides the speed, so only counts that keep it turning visibly are tried
-                const k = random(), q = here[Math.min(here.length - 1, Math.floor(here.length*(1 - k*k*.7)))];
+                const k = random(), q = hereHere[Math.min(hereHere.length - 1, Math.floor(hereHere.length*(1 - k*k*.7)))];
                 const most = Math.min(LAYER_TEETH_MAX[layer], Math.floor(Math.abs(q.ratio)*q.teeth/RATIO_MIN));
                 const teeth = random() < .35 ? between(TEETH_MIN, 20) : between(20, Math.max(20, most));
                 if (teeth <= most)
@@ -322,7 +348,8 @@ function generateMachine(seed, target = PART_TARGET)
                     }
             }
             failed = placed ? 0 : failed + 1;
-            if (placed) here.push(placed), ++count;
+            if (section >= 0 && !placed) ++stuck[section];
+            if (placed) here.push(placed), ++count, ++size[placed.section];
         }
     }
     return machine;
@@ -485,10 +512,11 @@ function gearWindows(teeth, style, root = gearRootR(teeth))
             return d <= Math.asin(w/rim) ? rim : Math.max(hub, w/Math.sin(d));
         }};
     }
-    if (style === 'holes' && depth > .2)
+    // a mainspring barrel: three big round windows, to show the spring coiled inside
+    if ((style === 'holes' || style === 'barrel') && depth > .2)
     {
-        const count = 5 + teeth%4, step = 2*Math.PI/count;
-        const rho = Math.min(depth*.4, mid*Math.sin(step/2)*.75), reach = Math.asin(rho/mid);
+        const count = style === 'barrel' ? 3 : 5 + teeth%4, step = 2*Math.PI/count;
+        const rho = Math.min(depth*(style === 'barrel' ? .46 : .4), mid*Math.sin(step/2)*.75), reach = Math.asin(rho/mid);
         const closed = Math.sqrt(mid*mid - rho*rho);
         for (let k = 0; k < count; ++k)
             for (let j = 0; j <= 7; ++j)
@@ -948,7 +976,7 @@ function forkMeshData()
 }
 
 // The gear the film breaks: one with nothing in front of it, whose loss stops a fair share of the machine, between a
-// quarter and 45% of it, so the break is seen and so is what it costs. Of those the biggest, marked down for
+// quarter and 55% of it, a motor as likely as not, so the break is seen and so is what it costs. Of those the biggest, marked down for
 // standing near the plate's edge, where half the picture would be bare plate. A machine with no such gear gives the
 // one whose share comes nearest a third.
 function cinematicBreakTarget(machine)
@@ -956,11 +984,11 @@ function cinematicBreakTarget(machine)
     let best = -1, bestSize = -Infinity, nearest = -1, nearestMiss = Infinity;
     for (const p of machine.parts)
     {
-        if (!p.alive || p.kind !== 'gear' || p.parent === -1) continue;
-        const share = machineSubtree(machine, p.id).length/machine.parts.length, miss = Math.abs(share - .34);
+        if (!p.alive || p.kind !== 'gear') continue;
+        const share = (machineSubtree(machine, p.id).length + 1)/machine.parts.length, miss = Math.abs(share - .4);
         if (miss < nearestMiss) nearest = p.id, nearestMiss = miss;
         const size = p.outerR - .5*Math.max(Math.abs(p.x) - 6, 0) - .8*Math.max(Math.abs(p.y) - 3, 0);
-        if (share >= .25 && share <= .45 && !machineCoveredAt(machine, p.x, p.y, p.layer) && size > bestSize)
+        if (share >= .25 && share <= .55 && !machineCoveredAt(machine, p.x, p.y, p.layer) && size > bestSize)
             best = p.id, bestSize = size;
     }
     return best >= 0 ? best : nearest;
@@ -1102,7 +1130,7 @@ function machinePickAny(machine, ox, oy, oz, dx, dy, dz, t = Infinity)
 // drive while the camera follows the spread, and pulls back to show the whole of it for the end card.
 
 const CINE_LENGTH = 30, CINE_END_CARD = 27;
-const CINE_SEED_A = 68, CINE_SEED_B = 10; // picked by eye: a big wheel to break in the middle of one, the other handsome whole
+const CINE_SEED_A = 7, CINE_SEED_B = 10; // picked by eye: a big wheel to break in the middle of one, the other handsome whole
 const CINE_BREAK_AT = 13;          // the gear shatters
 const CINE_REROLL_AT = 17;         // the first machine starts to leave
 const CINE_ASSEMBLE = 6;           // seconds the second one takes to build
@@ -1952,9 +1980,26 @@ function partZ(p) { return layerZ(p.layer) + (p.kind === 'balance' ? BALANCE_LIF
 // The escapement's own trimmings. A fork carries a ruby pallet at the end of each arm, set inside the arm's width so
 // it reaches no further than the arm does. A balance wheel has its hairspring, a fine blued spiral lying just over
 // it, which is not fixed to it: it turns half as far as the wheel and draws in and lets out as the wheel swings.
-let springMesh, palletMesh;
+let springMesh, palletMesh, mainspringMesh;
 function addEscapementTrim(o, p)
 {
+    // a motor: its mainspring coiled in the barrel's sunk web, turning with it, and a jewel at its hub that glows, so
+    // it is plain where the power comes from
+    if (p.motor)
+    {
+        const web = gearWindows(p.teeth, 'barrel'), size = (web.rim - .05)/.65;
+        const spring = o.addChild(new EngineObject3D(vec3(0, 0, GEAR_THICK*GEAR_WEB + .012), mainspringMesh));
+        spring.scale3D = vec3(size, size, 1);
+        spring.color = rgb(...currentTheme.screw.tint.map(v => v*.5));
+        spring.emissive = .25;
+        spring.specular = 1;
+        spring.shininess = 300;
+        spring.castShadow = false;
+        const jewel = o.addChild(new EngineObject3D(vec3(0, 0, GEAR_THICK + GEAR_BOSS + .02), jewelMesh));
+        jewel.scale3D = vec3(.36, .36, .2);
+        setJewel(jewel);
+        jewel.emissive = 1.4;
+    }
     if (p.kind === 'fork')
         for (const side of [-1, 1])
         {
@@ -1977,6 +2022,14 @@ function buildEscapementMeshes()
     for (let a = 0; a <= 5.5*2*PI; a += .12)
         points.push(vec3((.17 + .48*a/(5.5*2*PI))*Math.cos(a), (.17 + .48*a/(5.5*2*PI))*Math.sin(a), 0));
     springMesh = buildRibbon(points, .016, WHITE, false, vec3(0, 0, 1));
+    // the mainspring: wider, more turns, packed tighter at the arbor
+    const coil = [];
+    for (let a = 0; a <= 7*2*PI; a += .1)
+    {
+        const r = .2 + .45*Math.sqrt(a/(7*2*PI));
+        coil.push(vec3(r*Math.cos(a), r*Math.sin(a), 0));
+    }
+    mainspringMesh = buildRibbon(coil, .028, WHITE, false, vec3(0, 0, 1));
     palletMesh = buildBox(vec3(.09, FORK_HALF*2 - .012, FORK_THICK + .012));
 }
 

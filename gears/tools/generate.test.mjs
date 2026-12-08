@@ -10,7 +10,7 @@ const {generateMachine, layerZ, gearPitchR, gearOuterR, LAYER_COUNT, LAYER_GAP, 
 check(LAYER_COUNT === 4 && PLATE_W === 24 && PLATE_H === 13.5, 'four layers on a 24 by 13.5 plate');
 check(layerZ(1) - layerZ(0) === LAYER_GAP && LAYER_GAP > GEAR_THICK, 'layers stand apart by more than a gear is thick');
 
-const SEEDS = 300, STYLES = ['solid', 'spokes', 'holes', 'crescent'];
+const SEEDS = 300, STYLES = ['solid', 'spokes', 'holes', 'crescent', 'barrel'];
 const wrap = a => a - 2*Math.PI*Math.round(a/(2*Math.PI));
 const fails = {};
 const fail = (label, seed) => (fails[label] ||= []).push(seed);
@@ -32,8 +32,14 @@ for (let seed = 1; seed <= SEEDS; ++seed)
     if (layers.size === LAYER_COUNT) ++allLayers;
 
     // the tree
-    if (parts.filter(p => p.parent === -1).length !== 1 || parts[0].parent !== -1 || parts[0].link !== 'drive')
-        fail('one drive, and it is part 0', seed);
+    // two to four motors, built first, each the root of its own section; every part is in its parent's section,
+    // so no mesh, axle or belt ever joins two sections
+    const motors = parts.filter(p => p.parent === -1);
+    if (motors.length < 2 || motors.length > 4 || motors.some((p, i) => p.id !== i || p.link !== 'drive' || !p.motor || p.section !== i))
+        fail('two to four motors, parts 0 up, one a section', seed);
+    if (m.sections?.length !== motors.length) fail('a section for every motor', seed);
+    for (const p of parts)
+        if (p.parent >= 0 && p.section !== parts[p.parent].section) fail('every part is in its parent section', seed);
     for (const p of parts)
     {
         if (p.id !== parts.indexOf(p) || !p.alive || p.group !== 0) fail('ids are indexes, parts start alive in group 0', seed);
@@ -68,7 +74,11 @@ for (let seed = 1; seed <= SEEDS; ++seed)
         if (p.teeth > LAYER_TEETH_MAX[p.layer]) fail('wheels get smaller toward the front', seed);
         if (p.layer && p.teeth >= 22 && p.style === 'solid') fail('no big solid wheel hides the layers under it', seed);
         if (p.teeth*Math.abs(p.ratio)*DRIVE_SPEED/(2*Math.PI) > TOOTH_RATE_MAX + 1e-9) fail('no gear strobes', seed);
-        if (p.parent === -1) { if (p.ratio !== 1) fail('the drive turns at the drive speed', seed); continue; }
+        if (p.parent === -1)
+        {
+            if (Math.abs(p.ratio) < .6 || Math.abs(p.ratio) > 1.3 || p.ratio !== m.sections[p.section].speed) fail('a motor turns at its section speed', seed);
+            continue;
+        }
         const q = parts[p.parent];
         if (p.link === 'mesh')
         {
