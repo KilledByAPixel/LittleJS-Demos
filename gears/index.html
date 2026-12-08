@@ -386,7 +386,15 @@ function machineAngle(machine, id, t)
     const p = machine.parts[id], from = p.bornAt - SEAT_LEAD;
     // a fork or a balance wheel is moved by its escape wheel, whatever that is doing
     if (p.link === 'escapement')
+    {
+        // a balance wheel is kicked by its fork: with the fork broken it stops where it was
+        if (p.kind === 'balance')
+        {
+            const fork = machine.parts.find(q => q.kind === 'fork' && q.parent === p.parent);
+            if (fork && !fork.alive && fork.deadAt < t) t = fork.deadAt;
+        }
         return p.phase + (p.kind === 'fork' ? forkAngle : balanceAngle)(machineAngle(machine, p.parent, t));
+    }
     return p.ratio*groupAngle(machine, p.group, t < from ? from : t) + p.phase;
 }
 function machineSpeed(machine, id, t)
@@ -416,6 +424,7 @@ function machineBreak(machine, id, t)
     const p = machine.parts[id];
     if (!p || !p.alive) return [];
     p.alive = false;
+    p.deadAt = t;
     const cut = machineSubtree(machine, id);
     if (!p.group)
     {
@@ -1035,6 +1044,51 @@ function plateLayout(seed)
     marks[1].x = (random() - .5)*(PLATE_W - 4), marks[1].y = (random() - .5)*(PLATE_H - 2);
     for (let k = 0; k < 3; ++k) mark(pool.splice(Math.floor(random()*pool.length), 1)[0]);
     return {regions, rings, marks};
+}
+
+// How far an axle stands out from the plate: past its top gear, or only as high as it was told to stop.
+const AXLE_PROUD = .07;
+function axleTop(a) { return layerZ(a.topLayer) + (a.capZ || GEAR_THICK + AXLE_PROUD); }
+
+// What a click lands on, nearest the camera first: {kind, id, x, y, z}. kind is 'part' for anything that turns,
+// 'peg' for an axle left standing with nothing alive on it, 'band' for a belt still running, or 'plate' for the bare
+// plate; kind is undefined when the ray points away from it all.
+function machinePickAny(machine, ox, oy, oz, dx, dy, dz, t = Infinity)
+{
+    if (!(dz < -1e-9)) return {};
+    const at = z => (z - oz)/dz;
+    let best = {kind: 'plate', z: 0, distance: at(0)};
+    const id = machinePick(machine, ox, oy, oz, dx, dy, dz, t);
+    if (id >= 0)
+    {
+        const p = machine.parts[id], z = layerZ(p.layer) + GEAR_THICK;
+        best = {kind: 'part', id, z, distance: at(z)};
+    }
+    // a bare peg: the ray passes within reach of its top, or of its side on the way down
+    for (const a of machine.axles)
+    {
+        if (a.popped || machine.parts.some(p => p.axle === a.id && p.alive && !(p.bornAt > t))) continue;
+        const top = axleTop(a);
+        for (let z = top; z > 0; z -= .08)
+        {
+            const distance = at(z);
+            if (distance >= best.distance) break;
+            if (Math.hypot(ox + dx*distance - a.x, oy + dy*distance - a.y) < AXLE_R + .12)
+                { best = {kind: 'peg', id: a.id, z, distance}; break; }
+        }
+    }
+    // a band: anywhere over the run between its pulleys, on its layer, while both pulleys stand
+    for (let i = 0; i < machine.belts.length; ++i)
+    {
+        const b = machine.belts[i], z = layerZ(b.layer) + GEAR_THICK, distance = at(z);
+        if (distance >= best.distance || !machine.parts[b.from].alive || !machine.parts[b.to].alive) continue;
+        const x = ox + dx*distance, y = oy + dy*distance;
+        if (segmentDistance(x, y, b.x1, b.y1, b.x2, b.y2) < b.reach &&
+            Math.hypot(x - b.x1, y - b.y1) > machine.parts[b.from].outerR && Math.hypot(x - b.x2, y - b.y2) > machine.parts[b.to].outerR)
+            best = {kind: 'band', id: i, z, distance};
+    }
+    best.x = ox + dx*best.distance, best.y = oy + dy*best.distance;
+    return best;
 }
 
 // SIM END
@@ -1884,7 +1938,7 @@ function addAccent(object, p)
 }
 
 // how far an axle stands out from the plate: past its top gear, or only to the height it was told to stop at
-function axleHeight(a) { return layerZ(a.topLayer) + (a.capZ || GEAR_THICK + AXLE_CAP); }
+function axleHeight(a) { return axleTop(a); }
 const axleMeshCache = new Map;
 function axleMesh(height)
 {
@@ -2162,13 +2216,13 @@ const SHARD_GRAVITY = 24;
 const SHARD_CLEAR_Z = layerZ(LAYER_COUNT - 1) + GEAR_THICK + .45; // in front of every layer: free to tumble and fall
 const DUST_PER_SECTOR = 9, DUST_LIFE = .9;
 const shards = [];
-let dustMesh, shatterLight, shatterLightAge = 9;
+let dustMesh, shatterLight, shatterLightAge = 9, shatterLightPower = 5;
 
 function shatterPart(id)
 {
     const p = machine.parts[id];
-    // a fork and a balance wheel are too fine to break: a click on them does nothing
-    if (!p || !p.alive || !partObjects[id] || p.link === 'escapement') return;
+    if (!p || !p.alive || !partObjects[id]) return;
+    if (p.link === 'escapement') return popEscapementPart(id);
     const angle = machineAngle(machine, id, machineTime), metal = partMetal(machine, id);
     const plan = shatterPlan(machine, id, machine.seed, angle), random = simRandom(machine.seed*13 + id);
     machineBreak(machine, id, machineTime);
@@ -2198,9 +2252,10 @@ function shatterPart(id)
         }
     }
     snapBelts(id);
-    // a glint where it broke
-    shatterLight.pos3D = vec3(p.x, p.y, z + 1.2);
-    shatterLightAge = 0;
+    // a glint where it broke, sparks, and for a big wheel a jolt
+    flash(p.x, p.y, z + 1.2, 1 + p.outerR*.3);
+    spawnSparks(p.x, p.y, z + GEAR_THICK, 10 + Math.round(p.outerR*12));
+    shake(.02 + p.outerR*.03);
 }
 
 // a speck of metal thrown off a break, heading the way of angle a. It flies out only where nothing is in front of
@@ -2224,7 +2279,7 @@ function updateShards(dt)
 {
     for (let i = shards.length; i--;)
     {
-        const shard = shards[i], o = shard.o, pos = o.pos3D, clear = pos.z >= SHARD_CLEAR_Z || !shard.vz;
+        const shard = shards[i], o = shard.o, pos = o.pos3D, clear = pos.z >= SHARD_CLEAR_Z || !shard.vz || shard.free;
         if (shard.delay > 0) { shard.delay -= dt; continue; } // a part of the old machine waiting its turn to leave
         if (clear)
         {
@@ -2237,6 +2292,17 @@ function updateShards(dt)
         shard.life -= dt;
         // dust shrinks away as it goes
         if (shard.dust) o.scale3D = vec3(shard.dust*clamp(shard.life/.3, 0, 1));
+        if (shard.spark) o.scale3D = vec3(shard.spark*clamp(shard.life/.25, 0, 1));
+        if (shard.grow) o.scale3D = vec3(Math.min(o.scale3D.x + dt*shard.grow, 3), Math.min(o.scale3D.y + dt*shard.grow, 3), 1);
+        // a screw spins out of its hole before it flies
+        if (shard.unscrew > 0)
+        {
+            shard.unscrew -= dt;
+            o.rotation3D = vec3(PI/2, o.rotation3D.y + 40*dt, 0);
+            o.pos3D = vec3(pos.x, pos.y, pos.z + .3*dt);
+            shard.life += dt;
+            continue;
+        }
         if (shard.life <= 0 || o.pos3D.y < -PLATE_H*1.2)
         {
             o.destroy();
@@ -2246,7 +2312,7 @@ function updateShards(dt)
         }
     }
     shatterLightAge += dt;
-    shatterLight.intensity = 5*Math.max(0, 1 - shatterLightAge/.22)**2;
+    shatterLight.intensity = shatterLightPower*Math.max(0, 1 - shatterLightAge/.22)**2;
 }
 
 function clearShards()
@@ -2261,6 +2327,171 @@ function clickGear()
     const ray = render3D.screenToRay(mousePosScreen), o = ray.origin, d = ray.direction;
     const id = machinePick(machine, o.x, o.y, o.z, d.x, d.y, d.z, machineTime);
     id >= 0 && shatterPart(id);
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// POKING - everything answers a click. Gears shatter; the fork and the balance wheel pop off whole, the hairspring
+// springing loose; pegs left standing pop out of the plate; screws unscrew and fly; a band snaps; and the bare plate
+// throws a spark and a ring of light. Every break throws sparks, and a big one shakes the camera a little.
+
+const SPARK_LIFE = .55, SHAKE_DECAY = 9;
+let sparkMesh, ringMesh, shakeAmount = 0, hovered, wreckedSince = -1;
+const plateRings = [];
+
+// Something flies off whole: it leaves straight toward the camera, then tumbles and falls, as the shards do
+function launch(o, random, speed = 9, extra = {})
+{
+    const a = random()*2*PI, out = .6 + 1.4*random();
+    shards.push({o, vx: out*Math.cos(a), vy: out*Math.sin(a) + 1.5, vz: speed*(.8 + .4*random()),
+        spin: [random()*10 - 5, random()*10 - 5, random()*8 - 4], life: 4, ...extra});
+}
+
+// bright sparks thrown from a point, out toward the camera; light, not metal, so they may pass in front of anything
+function spawnSparks(x, y, z, count, color = rgb(1, .62, .22))
+{
+    const random = simRandom((x*1e3 ^ y*1e3 ^ machineTime*60) >>> 0);
+    for (let k = 0; k < count; ++k)
+    {
+        const o = new EngineObject3D(vec3(x, y, z + .05), sparkMesh, undefined, color);
+        o.emissive = 2;
+        o.castShadow = false;
+        o.receiveShadow = false;
+        const a = random()*2*PI, speed = 2 + 7*random(), size = .5 + random();
+        o.scale3D = vec3(size);
+        o.rotation3D = vec3(0, 0, a);
+        shards.push({o, vx: speed*Math.cos(a), vy: speed*Math.sin(a) + 2, vz: 3 + 5*random(), spin: [0, 0, 0],
+            free: true, spark: size, life: SPARK_LIFE*(.4 + .8*random())});
+    }
+}
+
+function shake(amount) { if (!cinematicMode) shakeAmount = Math.max(shakeAmount, amount); }
+
+// the fork or the balance wheel comes off whole: an escapement is never covered, so it has a clear way out
+function popEscapementPart(id)
+{
+    const p = machine.parts[id], o = partObjects[id];
+    if (!p || !p.alive || !o) return;
+    machineBreak(machine, id, machineTime);
+    partObjects[id] = undefined;
+    const random = simRandom(machine.seed*41 + id);
+    launch(o, random, 8);
+    // the hairspring springs loose: it flies off on its own, opening out as it goes
+    if (o.spring) launch(o.spring, random, 11, {grow: 2.2}), o.spring = undefined;
+    spawnSparks(p.x, p.y, partZ(p) + .2, 14);
+    flash(p.x, p.y, partZ(p) + 1, .7);
+    shake(.04);
+}
+
+// a peg with nothing left on it pops out of the plate, its jewel with it
+function popPeg(id)
+{
+    const a = machine.axles[id], o = axleObjects[id];
+    if (!a || a.popped) return;
+    a.popped = true;
+    axleObjects[id] = undefined;
+    if (o) launch(o, simRandom(machine.seed*43 + id), 10);
+    spawnSparks(a.x, a.y, .05, 8);
+    flash(a.x, a.y, .8, .5);
+}
+
+// a screw spins as it backs out, then flies
+function popScrew(screw)
+{
+    const random = simRandom(plateScrews.indexOf(screw)*7 + machineTime*60);
+    plateScrews.splice(plateScrews.indexOf(screw), 1);
+    screw.slot && screw.slot.destroy();
+    launch(screw, random, 4, {unscrew: .3});
+    spawnSparks(screw.pos3D.x, screw.pos3D.y, .08, 6, rgb(.7, .85, 1));
+}
+
+// a light where something happened, fading fast
+function flash(x, y, z, strength = 1)
+{
+    shatterLight.pos3D = vec3(x, y, z);
+    shatterLightAge = 0;
+    shatterLightPower = 5*strength;
+}
+
+// the bare plate: a spark, a flash, and a ring of light spreading out over the metal
+function pokePlate(x, y)
+{
+    const o = new EngineObject3D(vec3(x, y, .02), ringMesh, undefined, rgb(1, .86, .6));
+    o.additive = true;
+    o.emissive = 1;
+    o.castShadow = false;
+    o.receiveShadow = false;
+    o.rotation3D = vec3(PI/2, 0, 0); // the torus lies round Y, the plate faces Z
+    plateRings.push({o, age: 0});
+    spawnSparks(x, y, .02, 10);
+    flash(x, y, .9, .6);
+}
+
+function updatePlateRings(dt)
+{
+    for (let i = plateRings.length; i--;)
+    {
+        const ring = plateRings[i], k = (ring.age += dt)/.6;
+        ring.o.scale3D = vec3(.2 + 2.4*k, 1, .2 + 2.4*k);
+        ring.o.color = rgb(1, .86, .6, Math.max(0, 1 - k)**2);
+        if (k >= 1) ring.o.destroy(), plateRings.splice(i, 1);
+    }
+}
+
+// what a click lands on, and what it does about it
+function pokeAt(screenPos)
+{
+    const ray = render3D.screenToRay(screenPos), o = ray.origin, d = ray.direction;
+    // the screws first: they sit on the plate, round its edge, where nothing else does
+    if (d.z < 0)
+    {
+        const distance = (.07 - o.z)/d.z, x = o.x + d.x*distance, y = o.y + d.y*distance;
+        const screw = plateScrews.find(s => Math.hypot(s.pos3D.x - x, s.pos3D.y - y) < SCREW_SIZE*.6);
+        if (screw) return popScrew(screw);
+    }
+    const hit = machinePickAny(machine, o.x, o.y, o.z, d.x, d.y, d.z, machineTime);
+    if (hit.kind === 'part')
+    {
+        const p = machine.parts[hit.id];
+        p.link === 'escapement' ? popEscapementPart(hit.id) : shatterPart(hit.id);
+    }
+    else if (hit.kind === 'peg') popPeg(hit.id);
+    else if (hit.kind === 'band')
+    {
+        const b = machine.belts[hit.id];
+        machineBreak(machine, b.to, machineTime); // the driven pulley loses its drive: it and what it turns wind down
+        machine.parts[b.to].alive = true;          // but stays where it is
+        snapBelts(b.to);
+        b.snapped = true;
+        spawnSparks(hit.x, hit.y, hit.z, 12);
+        flash(hit.x, hit.y, hit.z + .8, .6);
+    }
+    else if (hit.kind === 'plate') pokePlate(hit.x, hit.y);
+}
+
+// The part under the cursor glows a little, so it is plain it can be broken
+function updateHover()
+{
+    let id = -1;
+    if (!cinematicMode && !freeCam && !isTouchDevice)
+    {
+        const ray = render3D.screenToRay(mousePosScreen), o = ray.origin, d = ray.direction;
+        id = machinePick(machine, o.x, o.y, o.z, d.x, d.y, d.z, machineTime);
+    }
+    const o = id >= 0 ? partObjects[id] : undefined;
+    if (o === hovered) return;
+    if (hovered) hovered.emissive = hovered.baseEmissive;
+    hovered = o;
+    if (o) o.baseEmissive = o.emissive, o.emissive = o.baseEmissive + .22;
+}
+
+// Once nothing is left turning, a fresh machine builds itself
+function updateWreck()
+{
+    const turning = machine.parts.some(p => p.alive && Math.abs(machineSpeed(machine, p.id, machineTime)) > .02);
+    if (turning || machineTime < rerollBusyUntil) return wreckedSince = -1;
+    if (wreckedSince < 0) wreckedSince = machineTime;
+    else if (machineTime - wreckedSince > 1.5 && !cinematicMode)
+        wreckedSince = -1, rerollMachine((machine.seed*7 + 1) % 1e6 + 1);
 }
 
 // The camera looks at the plate a little from the side and above, so the layers stand apart, and drifts slowly. It
@@ -2303,6 +2534,13 @@ function frameCamera()
     camera.pos = target.add(vec3(d*Math.sin(yaw)*Math.cos(pitch), d*Math.sin(pitch), d*Math.cos(yaw)*Math.cos(pitch)));
     camera.lookAt(target);
     camFocus = d;
+    // a jolt from a big break, dying away fast
+    if (shakeAmount > 1e-4)
+    {
+        const t = time*60, k = shakeAmount*d;
+        camera.pos = camera.pos.add(vec3(Math.sin(t*1.7)*k, Math.sin(t*2.3 + 1)*k, 0));
+        shakeAmount *= Math.exp(-SHAKE_DECAY/60);
+    }
 }
 
 // F: fly the camera by hand. WASD or arrows move, drag looks, Q and E go down and up, Shift is faster
@@ -2362,6 +2600,8 @@ function buildLights()
     rimLight = new Light3D(vec3(9, -4, 7), 28, rgb(.55, .72, 1), 1.2);
     shatterLight = new Light3D(vec3(), 8, rgb(1, .9, .7), 0);
     dustMesh = buildBox(vec3(1, 1, .35));
+    sparkMesh = buildBox(vec3(.18, .035, .035));
+    ringMesh = buildTorus(1, .025, 48, 6);
     studMesh = buildBox(vec3(.07, BAND_THICK + .03, BAND_FRONT - BAND_BACK + .02));
 }
 
@@ -2402,7 +2642,7 @@ function gameUpdate()
             if (keyWasPressed('Digit' + (k + 1)))
                 rerollMachine(1 + Math.floor(Math.random()*1e6), ASSEMBLE_TIME, k);
         if (freeCam) updateFreeCam();
-        else if (mouseWasPressed(0)) clickGear();
+        else if (mouseWasPressed(0)) pokeAt(mousePosScreen);
         // a new machine: right click, R, or a tap with two fingers
         if (mouseWasPressed(2) || keyWasPressed('KeyR') || twoFingerTap)
             rerollMachine(1 + Math.floor(Math.random()*1e6));
@@ -2419,8 +2659,11 @@ function gameUpdate()
     updateMachineObjects(machineTime);
     updateBelts(machineTime);
     updateShards(dt);
+    updatePlateRings(dt);
+    updateWreck();
     if (machineTime > meshEvictAt) evictGearMeshes();
     frameCamera();
+    updateHover();
     updatePost();
 }
 
