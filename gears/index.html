@@ -979,6 +979,64 @@ function plateFitDistance(yaw, pitch, aspect, halfTan)
     return distance;
 }
 
+// THE PLATE BEHIND. The part of the plate the gears stand on is cut into regions, each finished its own way and
+// tinted its own tone, with a dial ring or two sunk into it and markings engraved like a real movement's. Most of it
+// is hidden behind the gears at first, and comes to light as the machine is broken apart. Cut by straight guillotine
+// cuts, so the regions tile the plate exactly.
+const PLATE_FINISHES = ['perlage', 'geneve', 'barleycorn', 'hobnail', 'sunray', 'rosette', 'concentric'];
+const PLATE_REGION_MIN = 3;
+const PLATE_MARKS = ['ADJUSTED · FIVE POSITIONS', 'TWENTY-ONE JEWELS', 'UNADJUSTED', 'LITTLEJS', 'MADE BY LITTLEJS',
+    'FAST', 'SLOW', 'TEMPERATURE COMPENSATED', 'FINE PITCH', 'HAND FINISHED'];
+
+function plateLayout(seed)
+{
+    const random = simRandom(seed*131 + 7), regions = [];
+    const count = 4 + Math.floor(random()*4);
+    // split the biggest region again and again, across its longer side, until there are enough
+    regions.push({x0: -PLATE_W/2, y0: -PLATE_H/2, x1: PLATE_W/2, y1: PLATE_H/2});
+    for (let tries = 0; regions.length < count && tries < 100; ++tries)
+    {
+        regions.sort((a, b) => (b.x1 - b.x0)*(b.y1 - b.y0) - (a.x1 - a.x0)*(a.y1 - a.y0));
+        const r = regions[0], wide = r.x1 - r.x0 >= r.y1 - r.y0, from = wide ? r.x0 : r.y0, to = wide ? r.x1 : r.y1;
+        if (to - from < 2*PLATE_REGION_MIN) break;
+        const at = from + PLATE_REGION_MIN + random()*(to - from - 2*PLATE_REGION_MIN);
+        regions.splice(0, 1, wide ? {...r, x1: at} : {...r, y1: at}, wide ? {...r, x0: at} : {...r, y0: at});
+    }
+    // finishes and tones: each region differs from every neighbour it shares an edge with
+    regions.sort((a, b) => a.x0 - b.x0 || a.y0 - b.y0);
+    const touching = (a, b) =>
+    {
+        const ox = Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0), oy = Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0);
+        return (Math.abs(ox) < 1e-9 && oy > 1e-9) || (Math.abs(oy) < 1e-9 && ox > 1e-9);
+    };
+    for (let i = 0; i < regions.length; ++i)
+        for (let tries = 0; tries < 50; ++tries)
+        {
+            regions[i].finish = PLATE_FINISHES[Math.floor(random()*PLATE_FINISHES.length)];
+            regions[i].tone = Math.floor(random()*4);
+            if (!regions.slice(0, i).some(o => touching(o, regions[i]) && o.finish === regions[i].finish)) break;
+        }
+    // a ring or two: recessed dials, inside the plate
+    const rings = [];
+    for (let k = 0, want = 1 + Math.floor(random()*3); k < want; ++k)
+    {
+        const r = 1.4 + random()*2.4;
+        rings.push({x: (random() - .5)*(PLATE_W - 2*r - .4), y: (random() - .5)*(PLATE_H - 2*r - .4), r});
+    }
+    // engraved markings, the engine's name always among them
+    const marks = [], pool = PLATE_MARKS.slice();
+    const mark = text =>
+    {
+        const size = .26 + random()*.14, x = (random() - .5)*(PLATE_W - 1 - text.length*size*.7), y = (random() - .5)*(PLATE_H - 1);
+        marks.push({x: Math.max(-PLATE_W/2 + .5, Math.min(PLATE_W/2 - .5, x)), y, text, size, angle: random() < .3 ? Math.PI/2 : 0});
+    };
+    mark(pool.splice(3 + Math.floor(random()*2), 1)[0]);
+    marks.push({x: 0, y: 0, text: 'CAL. ' + (10 + seed % 90) + '-' + 'ABCDEFGH'[seed % 8], size: .34, angle: 0});
+    marks[1].x = (random() - .5)*(PLATE_W - 4), marks[1].y = (random() - .5)*(PLATE_H - 2);
+    for (let k = 0; k < 3; ++k) mark(pool.splice(Math.floor(random()*pool.length), 1)[0]);
+    return {regions, rings, marks};
+}
+
 // SIM END
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -1530,29 +1588,134 @@ function applyThemeLighting(theme)
     if (rimLight) rimLight.color = rgb(...L.rim);
     if (plateObject)
     {
-        const P = theme.plate;
-        plateObject.color = rgb(...P.tones[0]);
-        plateObject.shininess = P.shine;
-        plateObject.reflectivity = P.reflect;
-        plateObject.environment = getMaterialRoom([.9, .92, .96], theme);
-        plateObject.normalMap = finishMaps[P.finish] || finishMaps.perlage;
+        // the baked part takes its colours from its maps; the border is the darkest tone, finished in perlage
+        const P = theme.plate, darkest = plateRegionColor(theme, 0);
+        for (const o of [plateObject, plateBorder])
+        {
+            o.shininess = P.shine;
+            o.reflectivity = P.reflect*.8;
+            o.environment = getMaterialRoom([.9, .92, .96], theme);
+        }
+        plateBorder.color = rgb(darkest[0]*.8, darkest[1]*.8, darkest[2]*.8);
+        plateBorder.normalMap = finishMaps.perlage;
+        plateBorder.normalScale = .4;
     }
     for (const s of plateScrews) setMetal(s, theme.screw, theme, 'none');
 }
 
-// The upright plate everything stands on: dark metal with its finish, and themed screws round its edge,
-// each with its slot turned its own way.
+// The upright plate everything stands on. The part the gears stand on is baked fresh for every machine from
+// plateLayout: its regions, each in its own finish and tone, the seams between them, the dial rings and the engraved
+// markings, all as one colour map and one normal map. Round it runs a plain border in the theme's darkest tone, far
+// enough that the window is always filled. Screws are set round the edge.
+const PLATE_PIXELS = 64;           // pixels of the baked maps per world unit
+const PLATE_BAKE_MS = 4;           // milliseconds of baking a frame when a new machine comes in, so there is no hitch
+const PLATE_RELIEF = 2.2;          // how steep the baked finishes lean the surface
+let plateBorder, plateColorTexture, plateNormalTexture, plateBake;
+
+// the height of the plate's surface at a point in a region, 0 to 1: its finish, less the grooves cut into it. Called
+// for every pixel of a 1536 by 864 bake, so it keeps to cheap arithmetic
+function plateHeightAt(layout, region, x, y, textHeight)
+{
+    const cx = (region.x0 + region.x1)/2, cy = (region.y0 + region.y1)/2, lx = x - cx, ly = y - cy;
+    const radius = Math.sqrt(lx*lx + ly*ly), fade = Math.min(radius*3, 1);
+    const finish = region.finish, angle = finish === 'sunray' || finish === 'rosette' ? Math.atan2(ly, lx) : 0;
+    let h = .5;
+    switch (finish)
+    {
+        case 'perlage': // overlapping brushed circles, each row half a circle along, the later ones over the earlier
+        {
+            const s = .52, j0 = Math.floor(y/s);
+            let best = -1;
+            for (let j = j0 - 1; j <= j0 + 1; ++j)
+            {
+                const shift = j & 1 ? .5 : 0, i0 = Math.floor(x/s - shift);
+                for (let i = i0 - 1; i <= i0 + 1; ++i)
+                {
+                    const ex = x - (i + shift + .5)*s, ey = y - (j + .5)*s, d = Math.sqrt(ex*ex + ey*ey), rank = j*1000 + i;
+                    if (d < s*.72 && rank > best) best = rank, h = .5 + .5*Math.sin(d/(s*.72)*18)*(1 - .5*d/(s*.72));
+                }
+            }
+            break;
+        }
+        case 'geneve': // Côtes de Genève: wide arched stripes, finely ribbed
+        {
+            const u = (x + y*.35)/.9, f = u - Math.floor(u);
+            h = .5 + (Math.sin(f*Math.PI) - .5)*.7 + .12*Math.sin(((y - x*.35)/.9 + Math.sin(f*Math.PI)*.2)*2*Math.PI*7);
+            break;
+        }
+        case 'barleycorn': // engine turned interlocking waves
+        {
+            const u = x*2*Math.PI*1.4, v = y*2*Math.PI*1.4, a = Math.sin(u + Math.sin(v)*.9), b = Math.sin(v + Math.sin(u)*.9);
+            h = .5 + .25*(a + b) + .2*a*b;
+            break;
+        }
+        case 'hobnail': // a grid of tiny pyramids
+        {
+            const s = .2, fx = Math.abs(((x/s) % 1 + 1) % 1 - .5)*2, fy = Math.abs(((y/s) % 1 + 1) % 1 - .5)*2;
+            h = 1 - Math.max(fx, fy);
+            break;
+        }
+        case 'sunray': // fine lines brushed out from the region's middle
+        {
+            const k = (angle/(2*Math.PI) + .5)*720, i = Math.floor(k), b = k - i;
+            const line = (Math.sin(i*12.9898)*43758.5453 % 1 + 1) % 1, next = (Math.sin((i + 1)*12.9898)*43758.5453 % 1 + 1) % 1;
+            h = .5 + (line*(1 - b) + next*b - .5)*fade;
+            break;
+        }
+        case 'rosette': // a wave rosette turned round the region's middle
+            h = .5 + .45*(Math.sin(radius*15 + Math.sin(angle*12)*2.4)*.5 + Math.sin(angle*24)*.22)*fade;
+            break;
+        case 'concentric':
+            h = .5 + .5*Math.sin(radius*22)*fade;
+            break;
+    }
+    h = .25 + h*.5;
+    // a bevelled seam along every inner edge of a region
+    const edge = Math.min(region.x0 > -PLATE_W/2 + 1e-6 ? x - region.x0 : 9, region.x1 < PLATE_W/2 - 1e-6 ? region.x1 - x : 9,
+        region.y0 > -PLATE_H/2 + 1e-6 ? y - region.y0 : 9, region.y1 < PLATE_H/2 - 1e-6 ? region.y1 - y : 9);
+    if (edge < .07) h = Math.min(h, edge/.07*.6);
+    // dial rings: a groove at the rim and one inside it, the band between them flat and ticked like a dial
+    for (const ring of layout.rings)
+    {
+        const rx = x - ring.x, ry = y - ring.y;
+        if (Math.abs(rx) > ring.r + .05 || Math.abs(ry) > ring.r + .05) continue;
+        const d = Math.sqrt(rx*rx + ry*ry), inner = ring.r - .38;
+        if (d > ring.r + .05 || d < inner - .05) continue;
+        const outerGroove = Math.abs(d - ring.r), innerGroove = Math.abs(d - inner);
+        h = d < ring.r && d > inner ? .55 : h;
+        if (outerGroove < .05) h = Math.min(h, outerGroove/.05*.5);
+        if (innerGroove < .04) h = Math.min(h, innerGroove/.04*.5);
+        // sixty ticks, every fifth longer
+        const a = (Math.atan2(ry, rx)/(2*Math.PI) + .5)*60, tick = Math.abs(a - Math.round(a));
+        const long = Math.round(a) % 5 === 0, reach = long ? .26 : .14;
+        if (tick*2*Math.PI*d/60 < (long ? .03 : .018) && d > ring.r - .06 - reach && d < ring.r - .06) h = .2;
+    }
+    return h - textHeight*.45;
+}
+
 function buildPlate()
 {
+    // the border, a plain sheet behind the baked part, out past where the camera ever looks
     const fw = PLATE_W/2 + PLATE_BLEED, fh = PLATE_H/2 + PLATE_BLEED, repeat = 1.7;
-    const face = plateObject = new EngineObject3D(vec3(), new Mesh().addQuad(vec3(-fw, -fh, 0), vec3(fw, -fh, 0),
+    plateBorder = new EngineObject3D(vec3(0, 0, -.003), new Mesh().addQuad(vec3(-fw, -fh, 0), vec3(fw, -fh, 0),
         vec3(fw, fh, 0), vec3(-fw, fh, 0), WHITE, [vec2(0, 0), vec2(2*fw/repeat, 0), vec2(2*fw/repeat, 2*fh/repeat), vec2(0, 2*fh/repeat)]));
-    const w = PLATE_W/2, h = PLATE_H/2;
-    face.castShadow = false;
-    face.specular = .7;
+    plateBorder.castShadow = false;
+    plateBorder.specular = .5;
 
-    const random = simRandom(99);
-    const x = w - SCREW_INSET, y = h - SCREW_INSET;
+    // the baked part: one quad over the gear area, its maps the size of the area at PLATE_PIXELS a unit, image top
+    // at the plate's top
+    const w = PLATE_W/2, h = PLATE_H/2, width = PLATE_W*PLATE_PIXELS, height = Math.round(PLATE_H*PLATE_PIXELS);
+    const canvas = () => { const c = document.createElement('canvas'); c.width = width, c.height = height; return c; };
+    plateColorTexture = new TextureInfo(canvas(), true, false, false);
+    plateNormalTexture = new TextureInfo(canvas(), true, false, false);
+    plateObject = new EngineObject3D(vec3(), new Mesh().addQuad(vec3(-w, -h, 0), vec3(w, -h, 0), vec3(w, h, 0), vec3(-w, h, 0),
+        WHITE, [vec2(0, 1), vec2(1, 1), vec2(1, 0), vec2(0, 0)]), new TileInfo(vec2(), vec2(width, height), plateColorTexture, 0, 0));
+    plateObject.castShadow = false;
+    plateObject.specular = .6;
+    plateObject.normalMap = plateNormalTexture;
+    plateObject.normalScale = 1;
+
+    const random = simRandom(99), x = w - SCREW_INSET, y = h - SCREW_INSET;
     plateScrews.length = 0;
     for (const [sx, sy] of [[-x, -y], [x, -y], [x, y], [-x, y], [0, y], [0, -y], [-x/2, y], [x/2, y], [-x/2, -y], [x/2, -y]])
     {
@@ -1565,8 +1728,103 @@ function buildPlate()
         slot.rotation3D = vec3(0, 0, random()*PI);
         slot.scale3D = vec3(SCREW_SIZE*.92, SCREW_SIZE*.14, .004);
         slot.castShadow = false;
+        screw.slot = slot;
     }
     applyThemeLighting(currentTheme);
+    startPlateBake(machine ? machine.seed : 1, currentTheme, true);
+}
+
+// a region's colour: the theme's plate tone, leaned toward one of its enamel colours, kept deep and quiet so the
+// gears in front always stand out
+function plateRegionColor(theme, tone)
+{
+    const base = theme.plate.tones[tone % theme.plate.tones.length], tint = theme.enamel[tone % theme.enamel.length];
+    const light = (base[0] + base[1] + base[2])/3 > .2; // the ivory plate is pale, the rest are dark
+    return base.map((v, k) => light ? v*.8 + tint[k]*.1 : v*.62 + tint[k]*.24);
+}
+
+// Bake the plate for a machine: a colour map and a normal map from plateLayout. Done in slices of rows across frames
+// by stepPlateBake, or all at once when asked, as at load.
+function startPlateBake(seed, theme, now)
+{
+    const layout = plateLayout(seed), width = plateColorTexture.size.x, height = plateColorTexture.size.y;
+    // the engraved text, drawn white on black and read back as how deep the cut is at each pixel
+    const text = document.createElement('canvas');
+    text.width = width, text.height = height;
+    const context = text.getContext('2d');
+    context.fillStyle = '#000';
+    context.fillRect(0, 0, width, height);
+    context.fillStyle = '#fff';
+    context.textAlign = 'center';
+    context.textBaseline = 'middle';
+    for (const m of layout.marks)
+    {
+        context.save();
+        context.translate((m.x + PLATE_W/2)*PLATE_PIXELS, (PLATE_H/2 - m.y)*PLATE_PIXELS);
+        context.rotate(-m.angle);
+        context.font = `600 ${Math.round(m.size*PLATE_PIXELS)}px Georgia, serif`;
+        context.fillText(m.text, 0, 0);
+        context.restore();
+    }
+    const textPixels = context.getImageData(0, 0, width, height).data;
+    plateBake = {layout, theme, width, height, row: 0, textPixels, heights: new Float32Array(width*height),
+        color: new Uint8ClampedArray(width*height*4), normal: new Uint8ClampedArray(width*height*4)};
+    // the region each row crosses, as spans along it, found once a row instead of once a pixel
+    if (now || recordMode) while (plateBake) stepPlateBake(Infinity);
+}
+
+// Bake some more rows, for up to so many milliseconds; the heights run a row ahead of the normals, which need the
+// rows on both sides
+function stepPlateBake(budget = PLATE_BAKE_MS)
+{
+    const bake = plateBake;
+    if (!bake) return;
+    const {layout, theme, width, height, heights, color, normal, textPixels} = bake;
+    const tones = [0, 1, 2, 3].map(k => plateRegionColor(theme, k)), inlay = theme.screw.tint, start = performance.now();
+    let y = bake.row;
+    for (; y <= height && (y === bake.row || performance.now() - start < budget); ++y)
+    {
+        if (y < height)
+        {
+            const wy = PLATE_H/2 - (y + .5)/PLATE_PIXELS;
+            const spans = layout.regions.filter(r => wy >= r.y0 && wy <= r.y1);
+            let region = spans[0];
+            for (let x = 0; x < width; ++x)
+            {
+                const wx = (x + .5)/PLATE_PIXELS - PLATE_W/2, i = y*width + x;
+                if (wx > region.x1) region = spans.find(r => wx >= r.x0 && wx <= r.x1) || region;
+                const cut = textPixels[i*4]/255, hgt = heights[i] = plateHeightAt(layout, region, wx, wy, cut);
+                // colour: the region's tone, darker in grooves, the engraving filled with gold
+                const shade = .5 + .7*Math.min(hgt + cut*.45, 1), t = tones[region.tone];
+                for (let k = 0; k < 3; ++k)
+                    color[i*4 + k] = 255*Math.min(1, t[k]*shade*(1 - cut) + inlay[k]*.55*cut);
+                color[i*4 + 3] = 255;
+            }
+        }
+        const ny = y - 1; // normals for the row before, now that the rows round it are known
+        if (ny >= 0)
+        {
+            const row = ny*width, up = Math.max(ny - 1, 0)*width, down = Math.min(ny + 1, height - 1)*width;
+            for (let x = 0; x < width; ++x)
+            {
+                const left = x ? x - 1 : 0, right = x < width - 1 ? x + 1 : x;
+                const dx = (heights[row + right] - heights[row + left])*.5*PLATE_RELIEF;
+                const dy = (heights[down + x] - heights[up + x])*.5*PLATE_RELIEF;
+                const k = 1/Math.sqrt(dx*dx + dy*dy + 1), i = (row + x)*4;
+                normal[i] = (-dx*k*.5 + .5)*255;
+                normal[i + 1] = (dy*k*.5 + .5)*255;
+                normal[i + 2] = (k*.5 + .5)*255;
+                normal[i + 3] = 255;
+            }
+        }
+    }
+    bake.row = y;
+    if (y > height)
+    {
+        plateColorTexture.updateData(color);
+        plateNormalTexture.updateData(normal);
+        plateBake = undefined;
+    }
 }
 
 // The enamel that fills a wheel's sunk web: the web's own front face lifted a hair, as a mesh of its own, so it can
@@ -1793,6 +2051,7 @@ function rerollMachine(seed, assembleTime = ASSEMBLE_TIME, forceTheme = -1)
     }
     currentThemeIndex = forceTheme >= 0 ? forceTheme % THEMES.length : pickThemeForSeed(seed, currentThemeIndex);
     applyThemeLighting(THEMES[currentThemeIndex]);
+    startPlateBake(seed, THEMES[currentThemeIndex]);
     machine = generateMachine(seed);
     // the first part appears only once the old machine is well clear in front of the plate
     const born = assemblySchedule(machine, machineTime + wait + DROP_TIME, assembleTime);
@@ -2118,8 +2377,8 @@ function gameInit()
     const seed = asked || (cinematicMode ? CINE_SEED_A : recordMode ? 1 : 1 + Math.floor(Math.random()*1e6));
     currentThemeIndex = pickThemeForSeed(seed, -1);
     currentTheme = THEMES[currentThemeIndex];
-    buildPlate();
     machine = generateMachine(seed);
+    buildPlate();
     if (cinematicMode) cineData = cineAnchors(machine, generateMachine(CINE_SEED_B), 21);
     buildMachineObjects(machine);
     buildPost();
@@ -2156,6 +2415,7 @@ function gameUpdate()
     }
     twoFingerTap = false;
     machineTime += dt;
+    stepPlateBake();
     updateMachineObjects(machineTime);
     updateBelts(machineTime);
     updateShards(dt);
