@@ -1391,19 +1391,35 @@ function genevaStarAngle(phi, slots)
 
 // The star's shape, as the wheel builder takes it: at each angle in its own frame, solid from the axle out to the
 // bottom of a slot, open across the slot, and solid again out to the outline. Slots point from the middle out along
-// pi + k*2pi/slots, so slot 0 faces the driver when the star is at rest at angle 0. Between slots the outline is cut
-// back in an arc round where the driver stands, so the pin sweeps past it.
+// pi + k*2pi/slots, so slot 0 faces the driver when the star is at rest at angle 0. While the star rests, the driver
+// stands off one of the gaps between slots, and the pin comes round the far side of its circle: the metal is cut
+// back from that part of the pin's path, and in the classic locking arc inside it, and no further. The arms run on
+// out to the slot mouths, so the pin is at the metal the moment the star starts to turn.
 function genevaRadii(slots)
 {
-    const {So, Sb, Rc} = genevaDims(slots), step = 2*Math.PI/slots, w = GENEVA_PIN + GENEVA_CLEAR;
+    const {R, So, Sb} = genevaDims(slots), step = 2*Math.PI/slots, w = GENEVA_PIN + GENEVA_CLEAR;
+    const beta = Math.PI/2 - Math.PI/slots, lock = R - w - .06; // inside the pin's circle by enough to spare the arms
+    // how far a point is from the pin's path while the star rests, the driver at distance C along the gap
+    const fromPath = (x, y) =>
+    {
+        const dx = x - GENEVA_C, dy = y, phi = Math.atan2(dy, -dx); // phi from the driver's line toward the star
+        if (Math.abs(phi) >= beta) return Math.abs(Math.hypot(dx, dy) - R);
+        // beside the slot part of the circle: the nearest end of the path, at a slot mouth
+        const end = Math.sign(phi || 1)*beta;
+        return Math.hypot(dx + R*Math.cos(end), dy - R*Math.sin(end));
+    };
     return a =>
     {
         const toSlot = a - Math.PI - Math.round((a - Math.PI)/step)*step;
         const toGap = a - Math.PI - step/2 - Math.round((a - Math.PI - step/2)/step)*step;
-        // the cut arc: how far out the metal reaches before the driver's circle
-        const sg = GENEVA_C*Math.sin(toGap), cg = GENEVA_C*Math.cos(toGap);
-        // (past the circle's side the cut is taken as its nearest point, so the outline runs on without a step)
-        const outline = Math.max(Sb + .02, Math.min(So, cg - Math.sqrt(Math.max(Rc*Rc - sg*sg, 0))));
+        // out along this angle, measured from the gap the driver stands off, until the locking arc or the path
+        let outline = Sb + .02;
+        for (let r = Sb + .02; r <= So + 1e-9; r += .005)
+        {
+            const x = r*Math.cos(toGap), y = r*Math.sin(toGap);
+            if (Math.hypot(x - GENEVA_C, y) < lock || fromPath(x, y) < w) break;
+            outline = r;
+        }
         const side = Math.abs(Math.sin(toSlot)) > 1e-9 ? w/Math.abs(Math.sin(toSlot)) : Infinity;
         const open = Math.abs(toSlot) < Math.PI/2 && side > Sb ? Math.min(side, outline) : Sb;
         return [AXLE_R, .2, Sb, open, open, Math.max(outline, open)];

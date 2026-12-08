@@ -81,4 +81,13 @@ for (const label in fails)
     check(false, `${label} (seeds ${fails[label].slice(0, 6).join(', ')}, ${fails[label].length} in all)`);
 check(seen >= 40, `a Geneva drive in at least 40 of 100 machines (${seen})`);
 
+// the star's arms run out past where the pin comes in, on both sides of every slot, so the pin is at the metal
+// the moment the star starts to turn and is seen to push it
+for (const n of [4, 5, 6])
+{
+    const radii = genevaRadii(n), engage = GENEVA_C*Math.cos(Math.PI/n), side = Math.asin(.16/engage);
+    const reach = Math.min(...[1, -1].map(k => radii(Math.PI + k*side)[5]));
+    check(reach > engage + .03, `${n} slots: the arms reach past where the pin comes in (${reach.toFixed(3)} against ${engage.toFixed(3)})`);
+}
+
 done('geneva');
