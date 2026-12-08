@@ -2221,7 +2221,8 @@ function buildAccents()
 {
     buildFinishes();
     jewelMesh = buildSphere(1, 16, 8, true);
-    screwMesh = buildCylinder(1, 1, 20, true);
+    // a screw stands upright, its axis along z, so it turns about its own axis with a plain z rotation
+    screwMesh = meshFromData(solidsData([], [[0, 0, SCREW_SIZE/2, -.035, .035]]));
     slotMesh = buildBox(vec3(1, 1, 1));
 }
 
@@ -2386,21 +2387,19 @@ function buildPlate()
 // that were knocked out come back
 function makeScrews()
 {
-    for (const screw of plateScrews) screw.slot && screw.slot.destroy(), screw.destroy();
+    for (const screw of plateScrews) screw.destroy();
     const w = PLATE_W/2, h = PLATE_H/2, random = simRandom(99), x = w - SCREW_INSET, y = h - SCREW_INSET;
     plateScrews.length = 0;
     for (const [sx, sy] of [[-x, -y], [x, -y], [x, y], [-x, y], [0, y], [0, -y], [-x/2, y], [x/2, y], [-x/2, -y], [x/2, -y]])
     {
+        // the slot is part of the screw, so it turns, tumbles and flies with it
         const screw = new EngineObject3D(vec3(sx, sy, .035), screwMesh);
-        screw.rotation3D = vec3(PI/2, 0, 0);
-        screw.scale3D = vec3(SCREW_SIZE, .07, SCREW_SIZE);
+        screw.rotation3D = vec3(0, 0, random()*PI);
         setMetal(screw, currentTheme.screw, currentTheme, 'none');
         plateScrews.push(screw);
-        const slot = new EngineObject3D(vec3(sx, sy, .0705), slotMesh, undefined, rgb(.01,.01,.02));
-        slot.rotation3D = vec3(0, 0, random()*PI);
+        const slot = screw.addChild(new EngineObject3D(vec3(0, 0, .0355), slotMesh, undefined, rgb(.01,.01,.02)));
         slot.scale3D = vec3(SCREW_SIZE*.92, SCREW_SIZE*.14, .004);
         slot.castShadow = false;
-        screw.slot = slot;
     }
 }
 
@@ -3015,23 +3014,16 @@ function updateShards(dt)
         // a screw spins out of its hole before it flies
         if (shard.unscrew > 0)
         {
-            // the screw is round, so the slot is what shows it turning; it comes away with the screw once it is out
+            // turning about its own axis as it rises out of its hole, its slot going round with it
             shard.unscrew -= dt;
             o.pos3D = vec3(pos.x, pos.y, pos.z + .25*dt);
-            const slot = shard.slot;
-            if (slot)
-            {
-                slot.rotation3D = vec3(0, 0, slot.rotation3D.z - 25*dt);
-                slot.pos3D = vec3(pos.x, pos.y, o.pos3D.z + .0355);
-                if (shard.unscrew <= 0) slot.destroy(), shard.slot = undefined;
-            }
+            o.rotation3D = vec3(0, 0, o.rotation3D.z - 25*dt);
             shard.life += dt;
             continue;
         }
         if (shard.life <= 0 || o.pos3D.y < -PLATE_H*1.2)
         {
             o.destroy();
-            shard.slot && shard.slot.destroy();
             shard.mesh && shard.mesh.dispose();
             shard.inlay && shard.inlay.dispose();
             shards.splice(i, 1);
@@ -3043,7 +3035,7 @@ function updateShards(dt)
 
 function clearShards()
 {
-    for (const shard of shards) shard.o.destroy(), shard.slot && shard.slot.destroy(), shard.mesh && shard.mesh.dispose(), shard.inlay && shard.inlay.dispose();
+    for (const shard of shards) shard.o.destroy(), shard.mesh && shard.mesh.dispose(), shard.inlay && shard.inlay.dispose();
     shards.length = 0;
 }
 
@@ -3140,8 +3132,7 @@ function popScrew(screw)
 {
     const random = simRandom(plateScrews.indexOf(screw)*7 + machineTime*60);
     plateScrews.splice(plateScrews.indexOf(screw), 1);
-    launch(screw, random, 4, {unscrew: .5, slot: screw.slot});
-    screw.slot = undefined;
+    launch(screw, random, 4, {unscrew: .5});
     spawnSparks(screw.pos3D.x, screw.pos3D.y, .08, 6, rgb(.7, .85, 1));
 }
 
