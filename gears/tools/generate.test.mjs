@@ -60,7 +60,7 @@ for (let seed = 1; seed <= SEEDS; ++seed)
                 fail('a belt turns its pulleys the same way, in the ratio of their sizes', seed);
             continue;
         }
-        if (['escape', 'fork', 'balance', 'genevaDriver', 'genevaStar', 'ringGear', 'planet', 'carrier', 'crank', 'conrod', 'slider', 'guide'].includes(p.kind)) continue; // their own tests look at these
+        if (['escape', 'fork', 'balance', 'genevaDriver', 'genevaStar', 'ringGear', 'planet', 'carrier', 'crank', 'conrod', 'slider', 'guide', 'ratchet', 'pawl'].includes(p.kind)) continue; // their own tests look at these
         if (p.kind !== 'gear') { fail('a known kind', seed); continue; }
         if (!(p.teeth >= TEETH_MIN && p.teeth <= TEETH_MAX && p.teeth % 1 === 0)) fail('whole tooth counts in range', seed);
         if (Math.abs(p.r - gearPitchR(p.teeth)) > 1e-12 || Math.abs(p.outerR - gearOuterR(p.teeth)) > 1e-12)

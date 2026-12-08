@@ -340,6 +340,30 @@ function generateMachine(seed, target = PART_TARGET)
         }
     };
 
+    // A ratchet: a saw toothed wheel on the axle of a slowish gear of the layer below, and beside it on the same layer
+    // a pawl on a post of its own, its tip riding up each tooth and dropping off the steep face, a click a tooth. The
+    // teeth lean whichever way the wheel turns, so it always runs the free way.
+    const ratchet = (below, layer) =>
+    {
+        const candidates = below.filter(q => q.kind === 'gear' && Math.abs(q.ratio) >= .2 && Math.abs(q.ratio) <= 1.8 &&
+            axles[q.axle].topLayer === q.layer);
+        for (let tries = 0; tries < 30 && candidates.length; ++tries)
+        {
+            const q = candidates[Math.floor(random()*candidates.length)], psi = random()*2*Math.PI;
+            const px = q.x + PAWL_DIST*Math.cos(psi), py = q.y + PAWL_DIST*Math.sin(psi);
+            if (!machineFits(machine, q.x, q.y, RATCHET_R, layer, q.axle, -1) || !machineFits(machine, px, py, PAWL_REACH, layer, -1, -1))
+                continue;
+            const wheel = place({kind: 'ratchet', teeth: RATCHET_TEETH, r: RATCHET_ROOT, outerR: RATCHET_R, style: 'solid',
+                accent: 'none', tone: 0, parent: q.id, link: 'axle', alpha: 0, ratio: q.ratio, phase: random()*2*Math.PI,
+                hand: Math.sign(q.ratio), setOf: -1}, q.x, q.y, layer, q.axle);
+            wheel.setOf = wheel.id;
+            const pawl = place({kind: 'pawl', teeth: 0, r: PAWL_LENGTH, outerR: PAWL_REACH, style: 'solid', accent: 'none', tone: 0,
+                parent: wheel.id, link: 'pawl', alpha: psi, ratio: q.ratio, phase: 0, setOf: wheel.id}, px, py, layer, -1);
+            axles[pawl.axle].capZ = GEAR_THICK*.5 + .06;
+            return 2;
+        }
+    };
+
     // The escapement: an escape wheel on the axle of a slow, small gear of the layer below, with its fork and
     // balance wheel set out in a line from it, wherever all three fit. The slowest gears are tried first.
     const escapement = (below, layer) =>
@@ -414,6 +438,8 @@ function generateMachine(seed, target = PART_TARGET)
         if (layer && layer < LAYER_COUNT - 1 && !parts.some(p => p.kind === 'genevaStar') && parts.length < target - 2 && geneva(below, layer)) ++count;
         // and a crank and piston, its disc on this layer and its rod and slider on the next
         if (layer < LAYER_COUNT - 1 && !parts.some(p => p.kind === 'crank') && parts.length < target - 4) count += crank(below, layer) || 0;
+        // and a ratchet
+        if (layer && !parts.some(p => p.kind === 'ratchet') && parts.length < target - 2) count += ratchet(below, layer) || 0;
         // Sections grow evenly: most of the time the smallest one is grown, so no motor ends up driving the whole
         // machine and another nothing. A section that has run out of room is given up on after a while.
         const size = machine.sections.map((_, k) => parts.filter(p => p.section === k).length), stuck = size.map(() => 0);
@@ -516,6 +542,11 @@ function machineAngle(machine, id, t)
     if (p.link === 'geneva')
         return p.alpha + genevaStarAngle(machineAngle(machine, p.parent, t) - p.alpha, p.slots);
     if (p.link === 'ring' || p.link === 'fixed') return p.phase; // the ring gear and a crank's guide are held still
+    if (p.link === 'pawl')
+    {
+        const wheel = machine.parts[p.parent];
+        return pawlState(wheel, p, machineAngle(machine, wheel.id, t)).angle;
+    }
     if (p.link === 'crank')
     {
         const disc = machine.parts[p.parent];
@@ -542,7 +573,7 @@ function machineSpeed(machine, id, t)
 {
     const p = machine.parts[id];
     if (p.link === 'escapement' || p.link === 'geneva' || p.link === 'planet' || p.link === 'carrier' || p.link === 'ring' ||
-        p.link === 'crank' || p.link === 'fixed')
+        p.link === 'crank' || p.link === 'fixed' || p.link === 'pawl')
         // no tidy formula for these: the slope of the angle, measured
         return (machineAngle(machine, id, t + 1e-5) - machineAngle(machine, id, t - 1e-5))/2e-5;
     return t < p.bornAt - SEAT_LEAD ? 0 : p.ratio*groupSpeed(machine, p.group, t);
@@ -1502,6 +1533,65 @@ function guideMeshData()
         [-half - .08, -half, -y1, y1, 0, RAIL_THICK*.6], [half, half + .08, -y1, y1, 0, RAIL_THICK*.6]], [[0, 0, .1, 0, .025]]);
 }
 
+// THE RATCHET. A wheel of saw teeth and a pawl beside it on a post of its own. As the wheel turns its slopes lift the
+// pawl's tip, and each steep face lets it drop: a click a tooth. In the wheel's own frame a tooth runs from one steep
+// face to the next; hand is the way the wheel turns, and its slopes rise against that, so the pawl rides up them.
+const RATCHET_TEETH = 20, RATCHET_R = .82, RATCHET_DEPTH = .15, RATCHET_ROOT = RATCHET_R - RATCHET_DEPTH;
+const PAWL_DIST = RATCHET_R + .33; // from the wheel's centre to the pawl's pivot
+const PAWL_LENGTH = .55;           // from its pivot to its tip: with the pivot this far out, only the tip ever touches
+const PAWL_REACH = PAWL_LENGTH + .1;
+const PAWL_THICK = .1;
+
+function ratchetProfileRadius(hand, a)
+{
+    const u = a*RATCHET_TEETH/(2*Math.PI), f = u - Math.floor(u);
+    return RATCHET_ROOT + RATCHET_DEPTH*(hand > 0 ? 1 - f : f);
+}
+// Where the pawl's tip is and which tooth it rests on, with the wheel at angle theta. The pawl falls in toward the
+// wheel until some point along it first touches the outline: it is swung in from outside, in steps and then by
+// halves, and stops at the first touch, so it rests on a slope, or on a tooth's top when one is under its arm.
+// beta is the angle at the pivot between the way to the wheel's centre and the way along the pawl.
+function pawlState(wheel, pawl, theta)
+{
+    const toCentre = Math.atan2(wheel.y - pawl.y, wheel.x - pawl.x), side = -wheel.hand;
+    const point = (beta, f) =>
+    {
+        const a = toCentre + side*beta, x = pawl.x + f*PAWL_LENGTH*Math.cos(a), y = pawl.y + f*PAWL_LENGTH*Math.sin(a);
+        return {x, y, a, gap: Math.hypot(x - wheel.x, y - wheel.y) - ratchetProfileRadius(wheel.hand, Math.atan2(y - wheel.y, x - wheel.x) - theta)};
+    };
+    const clear = beta => [.55, .7, .85, 1].every(f => point(beta, f).gap > 0);
+    let out = Math.PI/2, inside = out;
+    for (let k = 1; k <= 48; ++k)
+    {
+        inside = Math.PI/2*(1 - k/48);
+        if (!clear(inside)) break;
+        out = inside;
+    }
+    for (let k = 0; k < 40; ++k)
+    {
+        const mid = (out + inside)/2;
+        clear(mid) ? out = mid : inside = mid;
+    }
+    const tip = point(out, 1), local = Math.atan2(tip.y - wheel.y, tip.x - wheel.x) - theta;
+    return {tx: tip.x, ty: tip.y, angle: tip.a, tooth: Math.floor(local*RATCHET_TEETH/(2*Math.PI))};
+}
+function ratchetMeshData(hand, a0 = 0, a1 = 2*Math.PI, rMin = 0)
+{
+    const angles = [], pitch = 2*Math.PI/RATCHET_TEETH, web = GEAR_THICK*GEAR_WEB, r = RATCHET_ROOT;
+    for (let k = 0; k < RATCHET_TEETH; ++k)
+        for (const f of [0, .25, .5, .75]) angles.push((k + f)*pitch);
+    // either side of every steep face, so it stands straight up
+    for (let k = 0; k < RATCHET_TEETH; ++k) angles.push(k*pitch - 1e-5, k*pitch + 1e-5);
+    return ringMeshData(sectorSamples(angles, a0, a1), a => [AXLE_R, .2, r*.45, r*.45, r - .08, ratchetProfileRadius(hand, a)],
+        [GEAR_THICK + GEAR_BOSS, web, web, GEAR_THICK], .5/RATCHET_R, a0, a1, rMin);
+}
+// the pawl, along +x from its pivot: a boss round the pivot, an arm, and a hooked tip
+function pawlMeshData()
+{
+    return solidsData([[0, PAWL_LENGTH - .04, -.045, .045, 0, PAWL_THICK]],
+        [[0, 0, .1, 0, PAWL_THICK + .02], [PAWL_LENGTH - .04, 0, .045, 0, PAWL_THICK]]);
+}
+
 // the ring as the wheel builder takes it: metal from its teeth out to its rim, no hub, no openings
 function ringGearMeshData(Zr, outer, a0 = 0, a1 = 2*Math.PI, rMin = 0)
 {
@@ -1999,7 +2089,7 @@ function partMeshData(p, a0, a1, rMin)
         p.kind === 'ringGear' ? ringGearMeshData(p.teeth, p.outerR, a0, a1, rMin) : p.kind === 'carrier' ? carrierMeshData(p.planets, p.r, a0, a1, rMin) :
         p.kind === 'genevaStar' ? genevaStarMeshData(p.slots, a0, a1, rMin) : p.kind === 'genevaDriver' ? genevaDriverMeshData(p.slots, a0, a1, rMin) :
         p.kind === 'crank' ? crankMeshData(a0, a1, rMin) : p.kind === 'conrod' ? rodMeshData() : p.kind === 'slider' ? sliderMeshData() :
-        p.kind === 'guide' ? guideMeshData() :
+        p.kind === 'guide' ? guideMeshData() : p.kind === 'ratchet' ? ratchetMeshData(p.hand, a0, a1, rMin) : p.kind === 'pawl' ? pawlMeshData() :
         gearMeshData(p.teeth, p.style, a0, a1, rMin);
 }
 
@@ -2007,7 +2097,7 @@ function partMeshData(p, a0, a1, rMin)
 function partKey(p)
 {
     return p.kind === 'pulley' ? 'pulley' + p.r : p.kind === 'gear' || p.kind === 'planet' ? p.teeth + p.style :
-        p.kind + (p.slots || '') + (p.teeth || '') + (p.planets || '') + p.r;
+        p.kind + (p.slots || '') + (p.teeth || '') + (p.planets || '') + p.r + (p.hand || '');
 }
 function partMesh(p)
 {
@@ -2581,6 +2671,14 @@ function updateMachineObjects(t)
             const k = clamp((1 - (p.bornAt - t)/DROP_TIME)*2.5, 0, 1);
             o.scale3D = vec3(offset ? k*k*(3 - 2*k) : 1);
         }
+        // a pawl dropping onto the next tooth: a click, seen as a couple of small sparks at its tip
+        if (p.kind === 'pawl' && !offset)
+        {
+            const wheel = machine.parts[p.parent], state = pawlState(wheel, p, machineAngle(machine, wheel.id, t));
+            if (o.tooth !== undefined && o.tooth !== state.tooth && wheel.alive)
+                spawnSparks(state.tx, state.ty, partZ(p) + PAWL_THICK, 2, rgb(1, .8, .45), .5);
+            o.tooth = state.tooth;
+        }
         if (o.spring)
         {
             // the hairspring: wound tighter as the wheel swings one way, let out as it swings back
@@ -2777,7 +2875,7 @@ function shatterPart(id)
     if (p.setOf >= 0)
     {
         const members = machine.parts.filter(q => q.setOf === p.setOf && q.alive && q.id !== p.setOf);
-        const order = q => q.kind === 'carrier' || q.kind === 'conrod' ? 0 : q.kind === 'planet' || q.kind === 'slider' ? 1 : 2;
+        const order = q => q.kind === 'carrier' || q.kind === 'conrod' || q.kind === 'pawl' ? 0 : q.kind === 'planet' || q.kind === 'slider' ? 1 : 2;
         members.sort((a, b) => order(a) - order(b));
         for (const q of members)
             q.kind === 'ringGear' ? (partObjects[q.id] ? shatterOne(q.id) : machineBreak(machine, q.id, machineTime)) :
@@ -2925,7 +3023,7 @@ function launch(o, random, speed = 9, extra = {})
 }
 
 // bright sparks thrown from a point, out toward the camera; light, not metal, so they may pass in front of anything
-function spawnSparks(x, y, z, count, color = rgb(1, .62, .22))
+function spawnSparks(x, y, z, count, color = rgb(1, .62, .22), scale = 1)
 {
     const random = simRandom((x*1e3 ^ y*1e3 ^ machineTime*60) >>> 0);
     for (let k = 0; k < count; ++k)
@@ -2934,7 +3032,7 @@ function spawnSparks(x, y, z, count, color = rgb(1, .62, .22))
         o.emissive = 2;
         o.castShadow = false;
         o.receiveShadow = false;
-        const a = random()*2*PI, speed = 2 + 7*random(), size = .5 + random();
+        const a = random()*2*PI, speed = (2 + 7*random())*scale, size = (.5 + random())*scale;
         o.scale3D = vec3(size);
         o.rotation3D = vec3(0, 0, a);
         shards.push({o, vx: speed*Math.cos(a), vy: speed*Math.sin(a) + 2, vz: 3 + 5*random(), spin: [0, 0, 0],
