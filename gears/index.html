@@ -2450,6 +2450,7 @@ function rerollMachine(seed, assembleTime = ASSEMBLE_TIME, forceTheme = -1)
 {
     const random = simRandom(seed*17 + 3);
     let wait = DISMANTLE_TIME;
+    shake(.012);
     if (machineTime < rerollBusyUntil)
     {
         // asked again while still at it: sweep the plate at once and start over
@@ -2658,7 +2659,7 @@ function shatterOne(id)
     // a glint where it broke, sparks, and for a big wheel a jolt
     flash(p.x, p.y, z + 1.2, 1 + p.outerR*.3);
     spawnSparks(p.x, p.y, z + GEAR_THICK, 10 + Math.round(p.outerR*12));
-    shake(.02 + p.outerR*.03);
+    shake(.003 + p.outerR*.004);
 }
 
 // a speck of metal thrown off a break, heading the way of angle a. It flies out only where nothing is in front of
@@ -2700,15 +2701,23 @@ function updateShards(dt)
         // a screw spins out of its hole before it flies
         if (shard.unscrew > 0)
         {
+            // the screw is round, so the slot is what shows it turning; it comes away with the screw once it is out
             shard.unscrew -= dt;
-            o.rotation3D = vec3(PI/2, o.rotation3D.y + 40*dt, 0);
-            o.pos3D = vec3(pos.x, pos.y, pos.z + .3*dt);
+            o.pos3D = vec3(pos.x, pos.y, pos.z + .25*dt);
+            const slot = shard.slot;
+            if (slot)
+            {
+                slot.rotation3D = vec3(0, 0, slot.rotation3D.z - 25*dt);
+                slot.pos3D = vec3(pos.x, pos.y, o.pos3D.z + .0355);
+                if (shard.unscrew <= 0) slot.destroy(), shard.slot = undefined;
+            }
             shard.life += dt;
             continue;
         }
         if (shard.life <= 0 || o.pos3D.y < -PLATE_H*1.2)
         {
             o.destroy();
+            shard.slot && shard.slot.destroy();
             shard.mesh && shard.mesh.dispose();
             shard.inlay && shard.inlay.dispose();
             shards.splice(i, 1);
@@ -2720,7 +2729,7 @@ function updateShards(dt)
 
 function clearShards()
 {
-    for (const shard of shards) shard.o.destroy(), shard.mesh && shard.mesh.dispose(), shard.inlay && shard.inlay.dispose();
+    for (const shard of shards) shard.o.destroy(), shard.slot && shard.slot.destroy(), shard.mesh && shard.mesh.dispose(), shard.inlay && shard.inlay.dispose();
     shards.length = 0;
 }
 
@@ -2791,7 +2800,7 @@ function popEscapementPart(id, speed = 8)
     const at = partPosition(machine, p, machineTime);
     spawnSparks(at.x, at.y, partZ(p) + .2, 14);
     flash(at.x, at.y, partZ(p) + 1, .7);
-    shake(.04);
+    shake(.006);
 }
 
 // a peg with nothing left on it pops out of the plate, its jewel with it
@@ -2817,8 +2826,8 @@ function popScrew(screw)
 {
     const random = simRandom(plateScrews.indexOf(screw)*7 + machineTime*60);
     plateScrews.splice(plateScrews.indexOf(screw), 1);
-    screw.slot && screw.slot.destroy();
-    launch(screw, random, 4, {unscrew: .3});
+    launch(screw, random, 4, {unscrew: .5, slot: screw.slot});
+    screw.slot = undefined;
     spawnSparks(screw.pos3D.x, screw.pos3D.y, .08, 6, rgb(.7, .85, 1));
 }
 
