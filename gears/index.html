@@ -308,6 +308,38 @@ function generateMachine(seed, target = PART_TARGET)
         }
     };
 
+    // A crank and piston: a crank disc on the axle of a quick gear of the layer below, its pin rising into the layer
+    // in front, where a rod runs from it to a slider in a straight guide. The guide stands on a post of its own. The
+    // strip they sweep is held by three circles, the disc on its layer and the rod and the guide in front; nothing
+    // goes in front of them or under them later, so the whole set can leave toward the camera at once.
+    const crank = (below, layer) =>
+    {
+        const candidates = below.filter(q => q.kind === 'gear' && Math.abs(q.ratio) >= .8 && Math.abs(q.ratio) <= 3.5 &&
+            axles[q.axle].topLayer === q.layer);
+        for (let tries = 0; tries < 30 && candidates.length; ++tries)
+        {
+            const q = candidates[Math.floor(random()*candidates.length)], beta = random()*2*Math.PI;
+            const ux = Math.cos(beta), uy = Math.sin(beta), {rod, guide} = crankDims();
+            const gx = q.x + ROD_LENGTH*ux, gy = q.y + ROD_LENGTH*uy, mx = q.x + ROD_LENGTH/2*ux, my = q.y + ROD_LENGTH/2*uy;
+            if (!machineFits(machine, q.x, q.y, CRANK_DISC, layer, q.axle, -1) ||
+                !machineFits(machine, mx, my, rod, layer + 1, q.axle, -1) || // the rod brings no axle of its own
+                !machineFits(machine, gx, gy, guide, layer + 1, -1, -1))
+                continue;
+            const shared = {teeth: 0, style: 'solid', accent: 'none', tone: 0, alpha: beta, ratio: q.ratio};
+            const disc = place({...shared, kind: 'crank', r: CRANK_DISC, outerR: CRANK_DISC, parent: q.id, link: 'axle',
+                phase: random()*2*Math.PI, setOf: -1}, q.x, q.y, layer, q.axle);
+            disc.setOf = disc.id;
+            const holder = place({...shared, kind: 'guide', r: guide, outerR: guide, parent: disc.id, link: 'fixed', phase: beta,
+                setOf: disc.id}, gx, gy, layer + 1, -1);
+            axles[holder.axle].capZ = .001; // the post ends under the guide, out of the slider's way
+            place({...shared, kind: 'slider', r: SLIDER_HALF, outerR: SLIDER_HALF, parent: disc.id, link: 'crank', phase: 0,
+                setOf: disc.id}, gx, gy, layer + 1, holder.axle);
+            place({...shared, kind: 'conrod', r: rod, outerR: rod, parent: disc.id, link: 'crank', phase: 0, setOf: disc.id,
+                sweep: [q.x, q.y, gx + (GUIDE_HALF - .45)*ux, gy + (GUIDE_HALF - .45)*uy, CRANK_SWEEP]}, mx, my, layer + 1, holder.axle);
+            return 4;
+        }
+    };
+
     // The escapement: an escape wheel on the axle of a slow, small gear of the layer below, with its fork and
     // balance wheel set out in a line from it, wherever all three fit. The slowest gears are tried first.
     const escapement = (below, layer) =>
@@ -380,6 +412,8 @@ function generateMachine(seed, target = PART_TARGET)
             count += planetary(below, layer) || 0;
         // and a Geneva drive, its driver on this layer and its star on the next
         if (layer && layer < LAYER_COUNT - 1 && !parts.some(p => p.kind === 'genevaStar') && parts.length < target - 2 && geneva(below, layer)) ++count;
+        // and a crank and piston, its disc on this layer and its rod and slider on the next
+        if (layer < LAYER_COUNT - 1 && !parts.some(p => p.kind === 'crank') && parts.length < target - 4) count += crank(below, layer) || 0;
         // Sections grow evenly: most of the time the smallest one is grown, so no motor ends up driving the whole
         // machine and another nothing. A section that has run out of room is given up on after a while.
         const size = machine.sections.map((_, k) => parts.filter(p => p.section === k).length), stuck = size.map(() => 0);
@@ -481,7 +515,12 @@ function machineAngle(machine, id, t)
     // a fork or a balance wheel is moved by its escape wheel, whatever that is doing
     if (p.link === 'geneva')
         return p.alpha + genevaStarAngle(machineAngle(machine, p.parent, t) - p.alpha, p.slots);
-    if (p.link === 'ring') return p.phase;    // the ring gear is held still
+    if (p.link === 'ring' || p.link === 'fixed') return p.phase; // the ring gear and a crank's guide are held still
+    if (p.link === 'crank')
+    {
+        const disc = machine.parts[p.parent];
+        return p.kind === 'slider' ? disc.alpha : disc.alpha + crankState(machineAngle(machine, disc.id, t) - disc.alpha).rod;
+    }
     if (p.link === 'planet' || p.link === 'carrier')
     {
         const sun = machine.parts[p.parent], frame = planetFrame(sun, p.index || 0, machineAngle(machine, sun.id, t));
@@ -502,7 +541,8 @@ function machineAngle(machine, id, t)
 function machineSpeed(machine, id, t)
 {
     const p = machine.parts[id];
-    if (p.link === 'escapement' || p.link === 'geneva' || p.link === 'planet' || p.link === 'carrier' || p.link === 'ring')
+    if (p.link === 'escapement' || p.link === 'geneva' || p.link === 'planet' || p.link === 'carrier' || p.link === 'ring' ||
+        p.link === 'crank' || p.link === 'fixed')
         // no tidy formula for these: the slope of the angle, measured
         return (machineAngle(machine, id, t + 1e-5) - machineAngle(machine, id, t - 1e-5))/2e-5;
     return t < p.bornAt - SEAT_LEAD ? 0 : p.ratio*groupSpeed(machine, p.group, t);
@@ -919,10 +959,10 @@ function machinePick(machine, ox, oy, oz, dx, dy, dz, t = Infinity)
     if (!(dz < -1e-9)) return best;
     for (const p of machine.parts)
     {
-        if (!p.alive || p.bornAt > t || p.kind === 'planet') continue;
+        if (!p.alive || p.bornAt > t || p.kind === 'planet' || p.kind === 'slider' || p.kind === 'guide') continue;
         const distance = (layerZ(p.layer) + GEAR_THICK - oz)/dz;
         if (distance <= 0 || distance >= bestDistance) continue;
-        if (Math.hypot(ox + dx*distance - p.x, oy + dy*distance - p.y) < p.outerR)
+        if (p.sweep ? inSweep(p.sweep, ox + dx*distance, oy + dy*distance) : Math.hypot(ox + dx*distance - p.x, oy + dy*distance - p.y) < p.outerR)
             best = p.id, bestDistance = distance;
     }
     return best;
@@ -933,7 +973,8 @@ function machinePick(machine, ox, oy, oz, dx, dy, dz, t = Infinity)
 function machineCoveredAt(machine, x, y, layer, exceptAxle = -1)
 {
     for (const q of machine.parts)
-        if (q.alive && q.layer > layer && q.axle !== exceptAxle && Math.hypot(q.x - x, q.y - y) < q.outerR)
+        if (q.alive && q.layer > layer && q.axle !== exceptAxle && q.kind !== 'slider' && q.kind !== 'guide' &&
+            (q.sweep ? inSweep(q.sweep, x, y) : Math.hypot(q.x - x, q.y - y) < q.outerR))
             return true;
     for (const b of machine.belts)
         if (b.layer > layer && !b.snapped && machine.parts[b.from].alive && machine.parts[b.to].alive &&
@@ -1363,9 +1404,102 @@ function planetFrame(sun, j, thetaS)
 // where a moving part is now: a planet travels round its sun, everything else stays put
 function partPosition(machine, p, t)
 {
+    if (p.link === 'crank')
+    {
+        // the rod hangs from the crank pin, the slider rides where the rod's far end is
+        const disc = machine.parts[p.parent], c = crankState(machineAngle(machine, disc.id, t) - disc.alpha);
+        const ux = Math.cos(disc.alpha), uy = Math.sin(disc.alpha), [x, y] = p.kind === 'slider' ? [c.s, 0] : [c.px, c.py];
+        return {x: disc.x + x*ux - y*uy, y: disc.y + x*uy + y*ux};
+    }
     if (p.kind !== 'planet') return p;
     const sun = machine.parts[p.parent];
     return planetFrame(sun, p.index, machineAngle(machine, sun.id, t));
+}
+
+// THE CRANK AND PISTON. A pin on a turning disc, a rod from the pin to a slider, and the slider held to a straight
+// line by its guide, so the disc's turning comes out as back and forth. In the frame where the guide runs along +x
+// from the disc's centre, with the crank at angle theta, the pin is at throw*(cos, sin) and the slider at s along
+// the line, where the rod's length reaches from one to the other.
+const CRANK_THROW = .4;            // from the disc's centre to its pin
+const CRANK_DISC = .58;
+const ROD_LENGTH = 1.5;            // pin to slider
+const ROD_HALF = .07, ROD_THICK = .07, ROD_Z = .16; // the rod lies over the guide's rails
+const SLIDER_HALF = .26, SLIDER_WIDTH = .11, SLIDER_Z = .02, SLIDER_THICK = .13;
+const RAIL_WIDTH = .09, RAIL_THICK = .16;
+const GUIDE_HALF = CRANK_THROW + SLIDER_HALF + .18; // from the guide's middle to the far side of its end bridge
+// The strip a set sweeps: within this of the line from the disc's centre to near the guide's far end. Its round ends
+// take in the pin's whole circle and the guide's far corners, and stay inside the disc's and the guide's circles.
+const CRANK_SWEEP = CRANK_THROW + .12;
+
+function crankDims()
+{
+    // the rod's circle holds everything from behind the pin to the slider, the guide's the whole stroke and more
+    return {rod: ROD_LENGTH/2 + CRANK_THROW + ROD_HALF, guide: GUIDE_HALF + .08};
+}
+function crankState(theta)
+{
+    const px = CRANK_THROW*Math.cos(theta), py = CRANK_THROW*Math.sin(theta);
+    const s = px + Math.sqrt(ROD_LENGTH*ROD_LENGTH - py*py);
+    return {px, py, s, rod: Math.atan2(-py, s - px)};
+}
+// is a point within the strip a crank set sweeps: [x1, y1, x2, y2, half width]
+function inSweep(sweep, x, y) { return segmentDistance(x, y, sweep[0], sweep[1], sweep[2], sweep[3]) < sweep[4]; }
+
+// solids for the crank's parts: boxes and short round bars, each closed on its own
+function solidsData(boxes, bars)
+{
+    const positions = [], normals = [], uvs = [], indices = [];
+    const face = (corners, n) =>
+    {
+        const base = positions.length/3;
+        corners.forEach(([x, y, z], k) => { positions.push(x, y, z); normals.push(...n); uvs.push(k === 1 || k === 2 ? 1 : 0, k > 1 ? 1 : 0); });
+        indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    };
+    for (const [x0, x1, y0, y1, z0, z1] of boxes)
+    {
+        face([[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]], [0, 0, 1]);
+        face([[x0, y1, z0], [x1, y1, z0], [x1, y0, z0], [x0, y0, z0]], [0, 0, -1]);
+        face([[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]], [0, -1, 0]);
+        face([[x1, y1, z0], [x0, y1, z0], [x0, y1, z1], [x1, y1, z1]], [0, 1, 0]);
+        face([[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]], [1, 0, 0]);
+        face([[x0, y1, z0], [x0, y0, z0], [x0, y0, z1], [x0, y1, z1]], [-1, 0, 0]);
+    }
+    for (const [cx, cy, r, z0, z1] of bars)
+        for (let k = 0, n = 20; k < n; ++k)
+        {
+            const a = k*2*Math.PI/n, b = (k + 1)*2*Math.PI/n, ca = Math.cos(a), sa = Math.sin(a), cb = Math.cos(b), sb = Math.sin(b);
+            const p = (c, s, z) => [cx + r*c, cy + r*s, z];
+            face([p(ca, sa, z0), p(cb, sb, z0), p(cb, sb, z1), p(ca, sa, z1)], [Math.cos((a + b)/2), Math.sin((a + b)/2), 0]);
+            face([[cx, cy, z1], p(ca, sa, z1), p(cb, sb, z1), [cx, cy, z1]], [0, 0, 1]);
+            face([[cx, cy, z0], p(cb, sb, z0), p(ca, sa, z0), [cx, cy, z0]], [0, 0, -1]);
+        }
+    return {positions, normals, uvs, indices};
+}
+function crankMeshData(a0 = 0, a1 = 2*Math.PI, rMin = 0)
+{
+    const angles = [], web = GEAR_THICK*GEAR_WEB, r = CRANK_DISC;
+    for (let k = 0; k < 96; ++k) angles.push(k*2*Math.PI/96);
+    return ringMeshData(sectorSamples(angles, a0, a1), () => [AXLE_R, .2, r*.5, r*.5, r - .1, r],
+        [GEAR_THICK + GEAR_BOSS, web, web, GEAR_THICK], .5/r, a0, a1, rMin);
+}
+// the rod from its big end at the pin, along +x, to its small end at the slider, each end an eye round its pin
+function rodMeshData()
+{
+    return solidsData([[0, ROD_LENGTH, -ROD_HALF*.7, ROD_HALF*.7, 0, ROD_THICK]],
+        [[0, 0, ROD_HALF*1.7, 0, ROD_THICK], [ROD_LENGTH, 0, ROD_HALF*1.4, 0, ROD_THICK]]);
+}
+// the slider, a block with the wrist pin standing up through the rod's small end
+function sliderMeshData()
+{
+    return solidsData([[-SLIDER_HALF, SLIDER_HALF, -SLIDER_WIDTH, SLIDER_WIDTH, 0, SLIDER_THICK]],
+        [[0, 0, .05, SLIDER_THICK - .01, ROD_Z - SLIDER_Z + ROD_THICK + .03]]);
+}
+// the guide: two rails either side of the slider's path, bridged at both ends, over the stroke and more
+function guideMeshData()
+{
+    const half = CRANK_THROW + SLIDER_HALF + .1, y0 = SLIDER_WIDTH + .015, y1 = y0 + RAIL_WIDTH;
+    return solidsData([[-half, half, y0, y1, 0, RAIL_THICK], [-half, half, -y1, -y0, 0, RAIL_THICK],
+        [-half - .08, -half, -y1, y1, 0, RAIL_THICK*.6], [half, half + .08, -y1, y1, 0, RAIL_THICK*.6]], [[0, 0, .1, 0, .025]]);
 }
 
 // the ring as the wheel builder takes it: metal from its teeth out to its rim, no hub, no openings
@@ -1864,6 +1998,8 @@ function partMeshData(p, a0, a1, rMin)
         p.kind === 'fork' ? forkMeshData() : p.kind === 'balance' ? balanceMeshData() :
         p.kind === 'ringGear' ? ringGearMeshData(p.teeth, p.outerR, a0, a1, rMin) : p.kind === 'carrier' ? carrierMeshData(p.planets, p.r, a0, a1, rMin) :
         p.kind === 'genevaStar' ? genevaStarMeshData(p.slots, a0, a1, rMin) : p.kind === 'genevaDriver' ? genevaDriverMeshData(p.slots, a0, a1, rMin) :
+        p.kind === 'crank' ? crankMeshData(a0, a1, rMin) : p.kind === 'conrod' ? rodMeshData() : p.kind === 'slider' ? sliderMeshData() :
+        p.kind === 'guide' ? guideMeshData() :
         gearMeshData(p.teeth, p.style, a0, a1, rMin);
 }
 
@@ -2311,7 +2447,7 @@ function axleMesh(height)
 }
 
 // the height a part's back face stands at: its layer's, but a balance wheel rides higher, over its fork
-function partZ(p) { return layerZ(p.layer) + (p.kind === 'balance' ? BALANCE_LIFT : 0); }
+function partZ(p) { return layerZ(p.layer) + (p.kind === 'balance' ? BALANCE_LIFT : p.kind === 'conrod' ? ROD_Z : p.kind === 'slider' ? SLIDER_Z : 0); }
 
 // The escapement's own trimmings. A fork carries a ruby pallet at the end of each arm, set inside the arm's width so
 // it reaches no further than the arm does. A balance wheel has its hairspring, a fine blued spiral lying just over
@@ -2326,9 +2462,10 @@ function addEscapementTrim(o, p)
         arbor.scale3D = vec3(.8, height, .8);
         setMetal(arbor, currentTheme.screw, currentTheme, 'none');
     }
-    if (p.kind === 'genevaDriver')
+    if (p.kind === 'genevaDriver' || p.kind === 'crank')
     {
-        const {R} = genevaDims(p.slots), height = LAYER_GAP + GEAR_THICK*.9;
+        const R = p.kind === 'crank' ? CRANK_THROW : genevaDims(p.slots).R;
+        const height = p.kind === 'crank' ? LAYER_GAP + ROD_Z + ROD_THICK + .04 - GEAR_THICK : LAYER_GAP + GEAR_THICK*.9;
         const pin = o.addChild(new EngineObject3D(vec3(R, 0, GEAR_THICK + height/2 - .02), pinMesh));
         pin.rotation3D = vec3(PI/2, 0, 0);
         pin.scale3D = vec3(1, height, 1);
@@ -2640,11 +2777,11 @@ function shatterPart(id)
     if (p.setOf >= 0)
     {
         const members = machine.parts.filter(q => q.setOf === p.setOf && q.alive && q.id !== p.setOf);
-        const order = q => q.kind === 'carrier' ? 0 : q.kind === 'planet' ? 1 : 2;
+        const order = q => q.kind === 'carrier' || q.kind === 'conrod' ? 0 : q.kind === 'planet' || q.kind === 'slider' ? 1 : 2;
         members.sort((a, b) => order(a) - order(b));
         for (const q of members)
             q.kind === 'ringGear' ? (partObjects[q.id] ? shatterOne(q.id) : machineBreak(machine, q.id, machineTime)) :
-                popEscapementPart(q.id, q.kind === 'carrier' ? 16 : 13);
+                popEscapementPart(q.id, q.kind === 'carrier' || q.kind === 'conrod' ? 16 : q.kind === 'slider' ? 14.5 : 13);
         return shatterOne(p.setOf);
     }
     return shatterOne(id);

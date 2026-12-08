@@ -1,9 +1,10 @@
 // Picking a gear with a ray, and the plan for how it shatters: only pieces with nothing in front of them fly.
 import {loadBlock, check, done} from './block.mjs';
 
-const {segmentDistance, generateMachine, machinePick, machineCoveredAt, machineBreak, shatterPlan, gearRootR, layerZ, AXLE_R, GEAR_THICK}
+const {segmentDistance, inSweep, generateMachine, machinePick, machineCoveredAt, machineBreak, shatterPlan, gearRootR, layerZ, AXLE_R, GEAR_THICK}
     = loadBlock('SIM');
 
+const covers = (q, x, y) => q.kind !== 'slider' && q.kind !== 'guide' && (q.sweep ? inSweep(q.sweep, x, y) : Math.hypot(q.x - x, q.y - y) < q.outerR);
 const fails = {};
 const fail = (label, seed) => (fails[label] ||= []).push(seed);
 let coveredSeen = 0, cutSeen = 0, dustSeen = 0, bigSeen = 0, bandsSeen = 0;
@@ -19,7 +20,7 @@ for (let seed = 1; seed <= 20; ++seed)
         const hit = machinePick(m, p.x, p.y, 50, 0, 0, -1);
         const covered = machineCoveredAt(m, p.x, p.y, p.layer);
         // written out again: is any living part on a higher layer over this point?
-        const over = parts.some(q => q.alive && q.layer > p.layer && Math.hypot(q.x - p.x, q.y - p.y) < q.outerR);
+        const over = parts.some(q => q.alive && q.layer > p.layer && covers(q, p.x, p.y));
         const band = m.belts.some(b => b.layer > p.layer && segmentDistance(p.x, p.y, b.x1, b.y1, b.x2, b.y2) < b.reach);
         if (covered !== (over || band)) fail('covered means a higher part or a band is over the point', seed);
         if (over ? !(hit >= 0 && parts[hit].layer > p.layer) : hit !== p.id) fail('a ray down an axle hits the frontmost gear there', seed);
@@ -67,7 +68,7 @@ for (let seed = 1; seed <= 20; ++seed)
                 {
                     if (r < s.rMin) continue;
                     const x = p.x + r*Math.cos(a + 1.3), y = p.y + r*Math.sin(a + 1.3);
-                    if (parts.some(q => q.alive && q.layer > p.layer && q.axle !== p.axle && Math.hypot(q.x - x, q.y - y) < q.outerR))
+                    if (parts.some(q => q.alive && q.layer > p.layer && q.axle !== p.axle && covers(q, x, y)))
                         fail('a flying piece has nothing in front of it', seed);
                     if (underBand(x, y, p.layer)) fail('a flying piece is not under a band', seed);
                 }
