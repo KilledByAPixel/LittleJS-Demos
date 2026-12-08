@@ -249,6 +249,40 @@ function generateMachine(seed, target = PART_TARGET)
         }
     };
 
+    // A planetary set: its sun on the axle of a gear of the layer below, the ring round it on the same layer, the
+    // planets between, and the carrier a layer in front. Tooth counts are chosen so the planets can sit evenly
+    // spaced: (Zs + Zr) must divide by how many there are.
+    const planetary = (below, layer) =>
+    {
+        const candidates = below.filter(q => q.kind === 'gear' && Math.abs(q.ratio) <= 2.2 && axles[q.axle].topLayer === q.layer);
+        for (let tries = 0; tries < 20 && candidates.length; ++tries)
+        {
+            const N = PLANET_COUNTS[Math.floor(random()*PLANET_COUNTS.length)], Zp = between(12, 16);
+            let Zs = between(12, 18);
+            while ((2*Zs + 2*Zp) % N) ++Zs;
+            const Zr = Zs + 2*Zp, outer = gearPitchR(Zr) + 1.25*GEAR_MODULE + .22, reach = gearPitchR(Zs) + gearPitchR(Zp);
+            const q = candidates[Math.floor(random()*candidates.length)];
+            if (Zs > 20 || Zs*Math.abs(q.ratio)*DRIVE_SPEED/(2*Math.PI) > TOOTH_RATE_MAX ||
+                !machineFits(machine, q.x, q.y, outer, layer, q.axle, -1) || !machineFits(machine, q.x, q.y, reach + .25, layer + 1, q.axle, -1))
+                continue;
+            const nominal = q.ratio, shared = {style: 'solid', accent: 'none', tone: 0, alpha: 0};
+            const sun = place({...shared, kind: 'gear', teeth: Zs, r: gearPitchR(Zs), outerR: gearOuterR(Zs), parent: q.id,
+                link: 'axle', ratio: q.ratio, phase: 0, planets: N, planetTeeth: Zp, setOf: -1}, q.x, q.y, layer, q.axle);
+            sun.setOf = sun.id;
+            place({...shared, kind: 'ringGear', teeth: Zr, r: gearPitchR(Zr), outerR: outer, parent: sun.id, link: 'ring',
+                ratio: nominal, phase: Zp % 2 ? 0 : Math.PI/Zr, setOf: sun.id}, q.x, q.y, layer, q.axle);
+            for (let j = 0; j < N; ++j)
+            {
+                const frame = planetFrame(sun, j, 0);
+                place({...shared, kind: 'planet', teeth: Zp, r: gearPitchR(Zp), outerR: gearOuterR(Zp), parent: sun.id,
+                    link: 'planet', ratio: nominal, phase: 0, index: j, setOf: sun.id}, frame.x, frame.y, layer, q.axle);
+            }
+            place({...shared, kind: 'carrier', teeth: 0, r: reach, outerR: reach + .2, parent: sun.id, link: 'carrier',
+                ratio: nominal, phase: 0, index: 0, setOf: sun.id, planets: N}, q.x, q.y, layer + 1, q.axle);
+            return 2 + N;
+        }
+    };
+
     // A Geneva drive: its driver disc on the axle of a gear of the layer below, its star GENEVA_C off on the layer in
     // front, wherever the disc, the star and the circle the pin sweeps all fit. Nothing may enter that circle later.
     const geneva = (below, layer) =>
@@ -267,7 +301,7 @@ function generateMachine(seed, target = PART_TARGET)
                 parent: q.id, link: 'axle', alpha: 0, ratio: q.ratio, phase: random()*2*Math.PI, slots,
                 reach: {layer: layer + 1, r: R + GENEVA_PIN + .05}}, q.x, q.y, layer, q.axle);
             place({kind: 'genevaStar', teeth: 0, r: So, outerR: So, style: 'solid', accent: 'none', tone: 0,
-                parent: driver.id, link: 'geneva', alpha, ratio: q.ratio/slots, phase: 0, slots}, sx, sy, layer + 1, -1);
+                parent: driver.id, link: 'geneva', alpha, ratio: q.ratio, phase: 0, slots}, sx, sy, layer + 1, -1);
             return true;
         }
     };
@@ -339,6 +373,9 @@ function generateMachine(seed, target = PART_TARGET)
             }
         // then the escapement, while its layer is still nearly empty and there is room for it
         if (layer && !parts.some(p => p.kind === 'escape') && parts.length < target - 3 && escapement(below, layer)) count += 3;
+        // a planetary set, and a Geneva drive, each a layer deep
+        if (layer && layer < LAYER_COUNT - 1 && !parts.some(p => p.kind === 'ringGear') && parts.length < target - 8)
+            count += planetary(below, layer) || 0;
         // and a Geneva drive, its driver on this layer and its star on the next
         if (layer && layer < LAYER_COUNT - 1 && !parts.some(p => p.kind === 'genevaStar') && parts.length < target - 2 && geneva(below, layer)) ++count;
         // Sections grow evenly: most of the time the smallest one is grown, so no motor ends up driving the whole
@@ -442,6 +479,12 @@ function machineAngle(machine, id, t)
     // a fork or a balance wheel is moved by its escape wheel, whatever that is doing
     if (p.link === 'geneva')
         return p.alpha + genevaStarAngle(machineAngle(machine, p.parent, t) - p.alpha, p.slots);
+    if (p.link === 'ring') return p.phase;    // the ring gear is held still
+    if (p.link === 'planet' || p.link === 'carrier')
+    {
+        const sun = machine.parts[p.parent], frame = planetFrame(sun, p.index || 0, machineAngle(machine, sun.id, t));
+        return p.link === 'carrier' ? frame.thetaC : frame.angle;
+    }
     if (p.link === 'escapement')
     {
         // a balance wheel is kicked by its fork: with the fork broken it stops where it was
@@ -457,7 +500,8 @@ function machineAngle(machine, id, t)
 function machineSpeed(machine, id, t)
 {
     const p = machine.parts[id];
-    if (p.link === 'escapement' || p.link === 'geneva') // no tidy formula for these: the slope of the angle, measured
+    if (p.link === 'escapement' || p.link === 'geneva' || p.link === 'planet' || p.link === 'carrier' || p.link === 'ring')
+        // no tidy formula for these: the slope of the angle, measured
         return (machineAngle(machine, id, t + 1e-5) - machineAngle(machine, id, t - 1e-5))/2e-5;
     return t < p.bornAt - SEAT_LEAD ? 0 : p.ratio*groupSpeed(machine, p.group, t);
 }
@@ -783,7 +827,9 @@ function ringMeshData(samples, radiiAt, heights, uvScale, a0, a1, rMin)
                  last[0][0]*lastC, last[0][0]*lastS, last[0][1], p[0][0]*c, p[0][0]*s, p[0][1]);
             // where an opening runs right out to the rim, as a Geneva star's slot does, the metal past it has no width:
             // its two walls would stand on the same spot facing each other, so neither is made
-            const outerGone = last[8][0] - last[4][0] < 1e-9 && p[8][0] - p[4][0] < 1e-9;
+            // (with no opening there, the outer wall is the edge of the inner metal, and stays)
+            const outerGone = last[8][0] - last[4][0] < 1e-9 && p[8][0] - p[4][0] < 1e-9 &&
+                (last[4][0] - last[3][0] > 1e-9 || p[4][0] - p[3][0] > 1e-9);
             // opening walls (where the window has width)
             if (last[4][0] - last[3][0] > 1e-9 || p[4][0] - p[3][0] > 1e-9)
             {
@@ -871,7 +917,7 @@ function machinePick(machine, ox, oy, oz, dx, dy, dz, t = Infinity)
     if (!(dz < -1e-9)) return best;
     for (const p of machine.parts)
     {
-        if (!p.alive || p.bornAt > t) continue;
+        if (!p.alive || p.bornAt > t || p.kind === 'planet') continue;
         const distance = (layerZ(p.layer) + GEAR_THICK - oz)/dz;
         if (distance <= 0 || distance >= bestDistance) continue;
         if (Math.hypot(ox + dx*distance - p.x, oy + dy*distance - p.y) < p.outerR)
@@ -1281,6 +1327,68 @@ function genevaDriverMeshData(slots, a0 = 0, a1 = 2*Math.PI, rMin = 0)
         [GEAR_THICK + GEAR_BOSS, web, web, GEAR_THICK], .5/Rd, a0, a1, rMin);
 }
 
+// THE PLANETARY SET. A sun gear on a train axle, three or four planets meshing round it, and a ring gear with its
+// teeth on the inside that every planet also meshes with. The ring is held still, so as the sun turns the planets
+// roll round inside the ring, carrying their carrier with them: they spin and orbit at once. With the ring fixed the
+// carrier turns at Zs/(Zs + Zr) of the sun, and in the carrier's own frame the sun and planets mesh as any two gears
+// do, so each planet's angle comes from meshPhase. The ring's teeth are the external tooth turned inside out: its
+// metal begins where a gear of the same count would end, so the planets' teeth sit in its gaps. With the sun's
+// phase 0 and planet 0 on the carrier's line, the ring is seated by half a tooth of turn when the planets have an
+// even count of teeth and none when odd, as then a gap and not a tooth faces outward (found numerically, held by test).
+const PLANET_COUNTS = [3, 4];
+
+function ringProfileRadius(Zr, a) { return 2*gearPitchR(Zr) - gearProfileRadius(Zr, a + Math.PI/Zr); }
+
+// the carrier's angle, and where planet j is and how far it has turned, for a sun at angle thetaS
+function planetFrame(sun, j, thetaS)
+{
+    const Zs = sun.teeth, Zp = sun.planetTeeth, Zr = Zs + 2*Zp, N = sun.planets;
+    const thetaC = thetaS*Zs/(Zs + Zr), alpha = j*2*Math.PI/N, d = gearPitchR(Zs) + gearPitchR(Zp);
+    return {thetaC, x: sun.x + d*Math.cos(thetaC + alpha), y: sun.y + d*Math.sin(thetaC + alpha),
+        angle: thetaC + meshPhase(thetaS - thetaC, Zs, Zp, alpha)};
+}
+
+// where a moving part is now: a planet travels round its sun, everything else stays put
+function partPosition(machine, p, t)
+{
+    if (p.kind !== 'planet') return p;
+    const sun = machine.parts[p.parent];
+    return planetFrame(sun, p.index, machineAngle(machine, sun.id, t));
+}
+
+// the ring as the wheel builder takes it: metal from its teeth out to its rim, no hub, no openings
+function ringGearMeshData(Zr, outer, a0 = 0, a1 = 2*Math.PI, rMin = 0)
+{
+    const angles = [], pitch = 2*Math.PI/Zr, toothAngles = gearToothAngles(Zr);
+    for (let k = 0; k < Zr; ++k)
+        for (const offset of toothAngles) angles.push(k*pitch + offset + Math.PI/Zr);
+    for (let k = 0; k < 64; ++k) angles.push(k*2*Math.PI/64);
+    return ringMeshData(sectorSamples(angles, a0, a1), a =>
+    {
+        const r = ringProfileRadius(Zr, a);
+        return [r, r, r + .02, r + .02, outer - .1, outer];
+    }, [GEAR_THICK, GEAR_THICK, GEAR_THICK, GEAR_THICK], .5/outer, a0, a1, Math.max(rMin, 0));
+}
+
+// the carrier: a hub with a straight arm out to each planet, lying a layer in front of them
+function carrierMeshData(N, reach, a0 = 0, a1 = 2*Math.PI, rMin = 0)
+{
+    const step = 2*Math.PI/N, w = .09, hub = .34, angles = [];
+    for (let k = 0; k < 180; ++k) angles.push(k*2*Math.PI/180);
+    for (let k = 0; k < N; ++k)
+        for (let r = hub; r <= reach + .2; r += .04)
+        {
+            const d = Math.asin(Math.min(1, w/r));
+            angles.push(k*step - d, k*step + d);
+        }
+    return ringMeshData(sectorSamples(angles, a0, a1), a =>
+    {
+        const d = Math.abs(a - Math.round(a/step)*step), arm = d < 1e-9 ? reach : Math.min(reach, w/Math.sin(d));
+        const out = Math.max(hub, arm);
+        return [AXLE_R, hub - .05, hub, hub, hub, out];
+    }, [GEAR_THICK*.6 + GEAR_BOSS, GEAR_THICK*.6, GEAR_THICK*.6, GEAR_THICK*.6], .5/reach, a0, a1, rMin);
+}
+
 // SIM END
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -1292,7 +1400,7 @@ function genevaDriverMeshData(slots, a0 = 0, a1 = 2*Math.PI, rMin = 0)
 // drive while the camera follows the spread, and pulls back to show the whole of it for the end card.
 
 const CINE_LENGTH = 30, CINE_END_CARD = 27;
-const CINE_SEED_A = 11, CINE_SEED_B = 10; // picked by eye: a big wheel to break in the middle of one, the other handsome whole
+const CINE_SEED_A = 11, CINE_SEED_B = 12; // picked by eye: a big wheel to break in the middle of one, the other handsome whole
 const CINE_BREAK_AT = 13;          // the gear shatters
 const CINE_REROLL_AT = 17;         // the first machine starts to leave
 const CINE_ASSEMBLE = 6;           // seconds the second one takes to build
@@ -1726,12 +1834,17 @@ function partMeshData(p, a0, a1, rMin)
 {
     return p.kind === 'pulley' ? pulleyMeshData(p.r, a0, a1, rMin) : p.kind === 'escape' ? escapeMeshData(a0, a1, rMin) :
         p.kind === 'fork' ? forkMeshData() : p.kind === 'balance' ? balanceMeshData() :
+        p.kind === 'ringGear' ? ringGearMeshData(p.teeth, p.outerR, a0, a1, rMin) : p.kind === 'carrier' ? carrierMeshData(p.planets, p.r, a0, a1, rMin) :
         p.kind === 'genevaStar' ? genevaStarMeshData(p.slots, a0, a1, rMin) : p.kind === 'genevaDriver' ? genevaDriverMeshData(p.slots, a0, a1, rMin) :
         gearMeshData(p.teeth, p.style, a0, a1, rMin);
 }
 
 // gears of one tooth count and style share a mesh; a pulley's is its own, by its size
-function partKey(p) { return p.kind === 'pulley' ? 'pulley' + p.r : p.kind === 'gear' ? p.teeth + p.style : p.kind + (p.slots || ''); }
+function partKey(p)
+{
+    return p.kind === 'pulley' ? 'pulley' + p.r : p.kind === 'gear' || p.kind === 'planet' ? p.teeth + p.style :
+        p.kind + (p.slots || '') + (p.teeth || '') + (p.planets || '') + p.r;
+}
 function partMesh(p)
 {
     const key = partKey(p);
@@ -2147,6 +2260,13 @@ function partZ(p) { return layerZ(p.layer) + (p.kind === 'balance' ? BALANCE_LIF
 let springMesh, palletMesh, mainspringMesh, pinMesh;
 function addEscapementTrim(o, p)
 {
+    if (p.kind === 'planet')
+    {
+        const height = LAYER_GAP + .04, arbor = o.addChild(new EngineObject3D(vec3(0, 0, GEAR_THICK + height/2 - .02), pinMesh));
+        arbor.rotation3D = vec3(PI/2, 0, 0);
+        arbor.scale3D = vec3(.8, height, .8);
+        setMetal(arbor, currentTheme.screw, currentTheme, 'none');
+    }
     if (p.kind === 'genevaDriver')
     {
         const {R} = genevaDims(p.slots), height = LAYER_GAP + GEAR_THICK*.9;
@@ -2257,8 +2377,8 @@ function updateMachineObjects(t)
         const offset = partDropOffset(machine, p.id, t);
         if (offset === Infinity) continue;
         const o = ensurePartObject(machine, p);
-        const angle = machineAngle(machine, p.id, t);
-        o.pos3D = vec3(p.x, p.y, partZ(p) + offset);
+        const angle = machineAngle(machine, p.id, t), at = partPosition(machine, p, t);
+        o.pos3D = vec3(at.x, at.y, partZ(p) + offset);
         o.rotation3D = vec3(0, 0, angle);
         if (offset || o.scale3D.x !== 1)
         {
@@ -2451,7 +2571,23 @@ function shatterPart(id)
 {
     const p = machine.parts[id];
     if (!p || !p.alive || !partObjects[id]) return;
-    if (p.link === 'escapement') return popEscapementPart(id);
+    if (p.link === 'escapement' || p.kind === 'planet' || p.kind === 'carrier') return popEscapementPart(id);
+    if (p.setOf >= 0)
+    {
+        const members = machine.parts.filter(q => q.setOf === p.setOf && q.alive && q.id !== p.setOf);
+        const order = q => q.kind === 'carrier' ? 0 : q.kind === 'planet' ? 1 : 2;
+        members.sort((a, b) => order(a) - order(b));
+        for (const q of members) q.kind === 'ringGear' ? shatterOne(q.id) : popEscapementPart(q.id);
+        return shatterOne(p.setOf);
+    }
+    return shatterOne(id);
+}
+
+// shatter one part into the pieces its plan gives
+function shatterOne(id)
+{
+    const p = machine.parts[id];
+    if (!p || !p.alive || !partObjects[id]) return;
     const angle = machineAngle(machine, id, machineTime), metal = partMetal(machine, id);
     const plan = shatterPlan(machine, id, machine.seed, angle), random = simRandom(machine.seed*13 + id);
     machineBreak(machine, id, machineTime);
@@ -2606,8 +2742,9 @@ function popEscapementPart(id)
     launch(o, random, 8);
     // the hairspring springs loose: it flies off on its own, opening out as it goes
     if (o.spring) launch(o.spring, random, 11, {grow: 2.2}), o.spring = undefined;
-    spawnSparks(p.x, p.y, partZ(p) + .2, 14);
-    flash(p.x, p.y, partZ(p) + 1, .7);
+    const at = partPosition(machine, p, machineTime);
+    spawnSparks(at.x, at.y, partZ(p) + .2, 14);
+    flash(at.x, at.y, partZ(p) + 1, .7);
     shake(.04);
 }
 

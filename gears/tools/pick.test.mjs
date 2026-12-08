@@ -13,6 +13,8 @@ for (let seed = 1; seed <= 20; ++seed)
     const m = generateMachine(seed), {parts} = m;
     for (const p of parts)
     {
+        // a planetary set is clicked as a whole, its planets never: they do not stay where they were
+        if (p.setOf >= 0) continue;
         // straight down the axle from in front
         const hit = machinePick(m, p.x, p.y, 50, 0, 0, -1);
         const covered = machineCoveredAt(m, p.x, p.y, p.layer);

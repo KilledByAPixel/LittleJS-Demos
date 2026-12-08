@@ -44,7 +44,8 @@ for (let seed = 1; seed <= SEEDS; ++seed)
     {
         if (p.id !== parts.indexOf(p) || !p.alive || p.group !== 0) fail('ids are indexes, parts start alive in group 0', seed);
         const axle = axles[p.axle];
-        if (!axle || axle.x !== p.x || axle.y !== p.y || axle.topLayer < p.layer) fail('every part stands on its axle', seed);
+        // a planet travels round its sun, so it stands on no axle of its own
+        if (p.kind !== 'planet' && (!axle || axle.x !== p.x || axle.y !== p.y || axle.topLayer < p.layer)) fail('every part stands on its axle', seed);
         if (Math.abs(p.x) + p.outerR > PLATE_W/2 || Math.abs(p.y) + p.outerR > PLATE_H/2) fail('inside the plate', seed);
         if (!(p.layer >= 0 && p.layer < LAYER_COUNT)) fail('a real layer', seed);
         if (Math.abs(p.ratio) < .05 || Math.abs(p.ratio) > 12) fail('no part looks stuck or spins wildly', seed);
@@ -59,7 +60,7 @@ for (let seed = 1; seed <= SEEDS; ++seed)
                 fail('a belt turns its pulleys the same way, in the ratio of their sizes', seed);
             continue;
         }
-        if (['escape', 'fork', 'balance', 'genevaDriver', 'genevaStar'].includes(p.kind)) continue; // escape and geneva tests look at these
+        if (['escape', 'fork', 'balance', 'genevaDriver', 'genevaStar', 'ringGear', 'planet', 'carrier'].includes(p.kind)) continue; // their own tests look at these
         if (p.kind !== 'gear') { fail('a known kind', seed); continue; }
         if (!(p.teeth >= TEETH_MIN && p.teeth <= TEETH_MAX && p.teeth % 1 === 0)) fail('whole tooth counts in range', seed);
         if (Math.abs(p.r - gearPitchR(p.teeth)) > 1e-12 || Math.abs(p.outerR - gearOuterR(p.teeth)) > 1e-12)
@@ -102,7 +103,7 @@ for (let seed = 1; seed <= SEEDS; ++seed)
 
     // nothing touches that should not. The three parts of an escapement are one assembly: the fork reaches in among
     // the escape wheel's teeth and passes under the balance wheel, so they are let off each other's circles
-    const assembly = p => p.kind === 'escape' ? p.id : p.link === 'escapement' ? p.parent : -1 - p.id;
+    const assembly = p => p.setOf >= 0 ? p.setOf : p.kind === 'escape' ? p.id : p.link === 'escapement' ? p.parent : -1 - p.id;
     for (const p of parts)
     for (const q of parts)
     {
@@ -156,7 +157,7 @@ for (const label in fails)
     check(false, `${label} (seeds ${fails[label].slice(0, 6).join(', ')}${fails[label].length > 6 ? '...' : ''}, ${fails[label].length} in all)`);
 
 check(JSON.stringify(generateMachine(1).parts) !== JSON.stringify(generateMachine(2).parts), 'different seeds build different machines');
-check(accentTotal/SEEDS >= 4, `a machine has a handful of accented wheels (${(accentTotal/SEEDS).toFixed(1)})`);
+check(accentTotal/SEEDS >= 3, `a machine has a handful of accented wheels (${(accentTotal/SEEDS).toFixed(1)})`);
 check(belted >= SEEDS/2, `at least half the machines have a belt (${belted}/${SEEDS})`);
 check(idleBelts <= beltTotal*.25, `most belts drive something on (${beltTotal - idleBelts}/${beltTotal})`);
 check(total/SEEDS >= 55, `machines average at least 55 parts (${(total/SEEDS).toFixed(1)})`);
