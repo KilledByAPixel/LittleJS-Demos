@@ -10,7 +10,7 @@ const {generateMachine, layerZ, gearPitchR, gearOuterR, LAYER_COUNT, LAYER_GAP, 
 check(LAYER_COUNT === 4 && PLATE_W === 24 && PLATE_H === 13.5, 'four layers on a 24 by 13.5 plate');
 check(layerZ(1) - layerZ(0) === LAYER_GAP && LAYER_GAP > GEAR_THICK, 'layers stand apart by more than a gear is thick');
 
-const SEEDS = 300, STYLES = ['solid', 'spokes', 'holes', 'crescent', 'barrel'];
+const SEEDS = 300, STYLES = ['solid', 'spokes', 'holes', 'crescent', 'barrel', 'petals', 'arches', 'ringholes', 'windows', 'comets'];
 const wrap = a => a - 2*Math.PI*Math.round(a/(2*Math.PI));
 const fails = {};
 const fail = (label, seed) => (fails[label] ||= []).push(seed);

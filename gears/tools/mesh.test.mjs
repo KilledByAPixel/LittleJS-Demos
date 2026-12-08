@@ -65,7 +65,7 @@ function inspect(data, teeth, label, a0, a1)
 for (const teeth of [12, 24, 72])
 {
     const volumes = {};
-    for (const style of ['solid', 'spokes', 'holes', 'crescent', 'barrel'])
+    for (const style of ['solid', 'spokes', 'holes', 'crescent', 'barrel', 'petals', 'arches', 'ringholes', 'windows', 'comets'])
     {
         volumes[style] = inspect(gearMeshData(teeth, style), teeth, `${teeth} ${style}`, 0, 2*Math.PI);
         const sector = inspect(gearMeshData(teeth, style, 1, 2), teeth, `${teeth} ${style} sector`, 1, 2);
@@ -76,6 +76,9 @@ for (const teeth of [12, 24, 72])
     if (teeth >= 24)
         check(volumes.spokes < volumes.solid*.9 && volumes.holes < volumes.solid*.97 && volumes.crescent < volumes.solid*.97,
             `${teeth}: the cut out styles have metal missing`);
+    if (teeth >= 24)
+        for (const style of ['petals', 'arches', 'ringholes', 'windows', 'comets'])
+            check(volumes[style] < volumes.solid*.985, `${teeth} ${style}: metal is missing (${(volumes[style]/volumes.solid).toFixed(2)})`);
 }
 
 // relief: a hub stands proud of the rim, and on a wheel with room for it the web between them is sunk

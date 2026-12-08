@@ -188,7 +188,9 @@ function generateMachine(seed, target = PART_TARGET)
     const styleFor = (teeth, layer) =>
     {
         const k = random();
-        return teeth < 22 ? 'solid' : k < .5 ? 'spokes' : k < .72 ? 'holes' : k < .88 || layer ? 'crescent' : 'solid';
+        if (teeth < 22) return 'solid';
+        const styles = ['spokes', 'spokes', 'holes', 'crescent', 'petals', 'arches', 'windows', 'comets', 'ringholes'];
+        return k < .9 || layer ? styles[Math.floor(k/.9*styles.length) % styles.length] : 'solid';
     };
     // a few of the wheels are special: engraved with a spiral, or their sunk web filled with coloured enamel
     const accentFor = teeth =>
@@ -551,6 +553,60 @@ function gearWindows(teeth, style, root = gearRootR(teeth))
             return mid + drift*u + sign*depth*.3*Math.sqrt(1 - u*u)*(.4 + .6*(u + 1)/2);
         };
         return {hub, rim, angles, inner: a => shape(a, -1), outer: a => shape(a, 1)};
+    }
+    // The rest are slots: count windows round the wheel, each spanning a share of its step, its inner and outer edge
+    // given as a function of u, which runs -1 to 1 across the window. Both edges meet at u = ±1, where the metal
+    // between windows closes, so the outline is continuous. The edges are sampled densely toward the ends, where a
+    // window's corners are.
+    const slots = (count, span, edges) =>
+    {
+        const step = 2*Math.PI/count, half = step*span/2, [closed] = edges(1);
+        for (let k = 0; k < count; ++k)
+            for (let j = 0; j <= 12; ++j)
+            {
+                const d = half*Math.sin(Math.PI/2*j/12);
+                angles.push(k*step - d, k*step + d);
+            }
+        const at = (a, side) =>
+        {
+            const u = nearest(a, step)/half;
+            return Math.abs(u) >= 1 ? closed : edges(u)[side];
+        };
+        return {hub, rim, angles, inner: a => at(a, 0), outer: a => at(a, 1)};
+    };
+    const low = hub + .04, high = rim - .04, tall = high - low;
+    if (style === 'petals' && depth > .3) // petals: windows wide at the hub that taper to a point toward the rim
+        return slots(5 + teeth%3, .82, u => [low + tall*.08*u*u, low + tall*.08*u*u + tall*.9*(1 - Math.abs(u))**1.4]);
+    if (style === 'arches' && depth > .3) // gothic arches: a flat sill, straight sides, a pointed top
+        return slots(6 + teeth%3, .7, u => [low + .02, low + .02 + tall*(.62*(1 - u*u)**.06 + .3*(1 - Math.abs(u))**1.2)]);
+    if (style === 'windows' && depth > .3) // rounded rectangles
+        return slots(4 + teeth%4, .72, u => { const h = tall*.4*(1 - u**8)**.125; return [low + tall/2 - h, low + tall/2 + h]; });
+    if (style === 'comets' && depth > .3) // teardrops swept round, fat at the head, thin at the tail, rising as they go
+        return slots(5, .78, u => { const c = mid + depth*.22*u, h = depth*.28*Math.sqrt(1 - u*u)*(.25 + .75*(1 + u)/2); return [c - h, c + h]; });
+    if (style === 'ringholes' && depth > .3)
+    {
+        // two rings of small holes, staggered: the inner ring's holes between the outer ring's
+        const count = 8 + teeth%5, step = 2*Math.PI/count, r1 = hub + depth*.32, r2 = hub + depth*.72;
+        const rho = Math.min(depth*.17, r1*Math.sin(step/4)*.85), reach1 = Math.asin(rho/r1), reach2 = Math.asin(rho/r2);
+        for (let k = 0; k < count; ++k)
+            for (let j = 0; j <= 5; ++j)
+            {
+                const f = Math.sin(Math.PI/2*j/5);
+                angles.push(k*step - reach2*f, k*step + reach2*f, k*step + step/2 - reach1*f, k*step + step/2 + reach1*f);
+            }
+        const closed = Math.sqrt(r1*r1 - rho*rho);
+        const at = (a, sign) =>
+        {
+            const d2 = Math.abs(nearest(a, step)), d1 = Math.abs(nearest(a - step/2, step));
+            for (const [d, r, reach] of [[d2, r2, reach2], [d1, r1, reach1]])
+                if (d < reach)
+                {
+                    const sn = r*Math.sin(d);
+                    return r*Math.cos(d) + sign*Math.sqrt(Math.max(rho*rho - sn*sn, 0));
+                }
+            return closed;
+        };
+        return {hub, rim, angles, inner: a => at(a, -1), outer: a => at(a, 1)};
     }
     return {hub, rim, angles, inner: () => mid, outer: () => mid};
 }
@@ -2024,12 +2080,12 @@ function buildEscapementMeshes()
     springMesh = buildRibbon(points, .016, WHITE, false, vec3(0, 0, 1));
     // the mainspring: wider, more turns, packed tighter at the arbor
     const coil = [];
-    for (let a = 0; a <= 7*2*PI; a += .1)
+    for (let a = 0; a <= 10*2*PI; a += .08)
     {
-        const r = .2 + .45*Math.sqrt(a/(7*2*PI));
+        const r = .2 + .45*Math.sqrt(a/(10*2*PI));
         coil.push(vec3(r*Math.cos(a), r*Math.sin(a), 0));
     }
-    mainspringMesh = buildRibbon(coil, .028, WHITE, false, vec3(0, 0, 1));
+    mainspringMesh = buildRibbon(coil, .016, WHITE, false, vec3(0, 0, 1));
     palletMesh = buildBox(vec3(.09, FORK_HALF*2 - .012, FORK_THICK + .012));
 }
 
