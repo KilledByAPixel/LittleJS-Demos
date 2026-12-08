@@ -1993,9 +1993,10 @@ function applyThemeLighting(theme)
 // markings, all as one colour map and one normal map. Round it runs a plain border in the theme's darkest tone, far
 // enough that the window is always filled. Screws are set round the edge.
 const PLATE_PIXELS = 64;           // pixels of the baked maps per world unit
-const PLATE_BAKE_MS = 4;           // milliseconds of baking a frame when a new machine comes in, so there is no hitch
+const PLATE_BAKE_MS = 4;           // milliseconds of baking a frame, so there is no hitch
+const PLATE_RUSH_MS = 10;          // the same when the plate is wanted now and was not baked ahead
 const PLATE_RELIEF = 2.2;          // how steep the baked finishes lean the surface
-let plateBorder, plateColorTexture, plateNormalTexture, plateBake;
+let plateBorder, plateColorTexture, plateNormalTexture, plateBake, plateAhead;
 
 // the height of the plate's surface at a point in a region, 0 to 1: its finish, less the grooves cut into it. Called
 // for every pixel of a 1536 by 864 bake, so it keeps to cheap arithmetic
@@ -2138,7 +2139,7 @@ function plateRegionColor(theme, tone)
 
 // Bake the plate for a machine: a colour map and a normal map from plateLayout. Done in slices of rows across frames
 // by stepPlateBake, or all at once when asked, as at load.
-function startPlateBake(seed, theme, now)
+function startPlateBake(seed, theme, now, ahead)
 {
     const layout = plateLayout(seed), width = plateColorTexture.size.x, height = plateColorTexture.size.y;
     // the engraved text, drawn white on black and read back as how deep the cut is at each pixel
@@ -2160,7 +2161,7 @@ function startPlateBake(seed, theme, now)
         context.restore();
     }
     const textPixels = context.getImageData(0, 0, width, height).data;
-    plateBake = {layout, theme, width, height, row: 0, textPixels, heights: new Float32Array(width*height),
+    plateBake = {seed, theme, ahead, budget: ahead ? PLATE_BAKE_MS : PLATE_RUSH_MS, layout, width, height, row: 0, textPixels, heights: new Float32Array(width*height),
         color: new Uint8ClampedArray(width*height*4), normal: new Uint8ClampedArray(width*height*4)};
     // the region each row crosses, as spans along it, found once a row instead of once a pixel
     if (now || recordMode) while (plateBake) stepPlateBake(Infinity);
@@ -2168,10 +2169,11 @@ function startPlateBake(seed, theme, now)
 
 // Bake some more rows, for up to so many milliseconds; the heights run a row ahead of the normals, which need the
 // rows on both sides
-function stepPlateBake(budget = PLATE_BAKE_MS)
+function stepPlateBake(budget)
 {
     const bake = plateBake;
     if (!bake) return;
+    budget ??= bake.budget;
     const {layout, theme, width, height, heights, color, normal, textPixels} = bake;
     const tones = [0, 1, 2, 3].map(k => plateRegionColor(theme, k)), inlay = theme.screw.tint, start = performance.now();
     let y = bake.row;
@@ -2214,10 +2216,31 @@ function stepPlateBake(budget = PLATE_BAKE_MS)
     bake.row = y;
     if (y > height)
     {
-        plateColorTexture.updateData(color);
-        plateNormalTexture.updateData(normal);
         plateBake = undefined;
+        if (bake.ahead) plateAhead = bake;
+        else showPlate(bake);
     }
+}
+
+function showPlate(bake)
+{
+    plateColorTexture.updateData(bake.color);
+    plateNormalTexture.updateData(bake.normal);
+}
+
+// The next machine a right click or a wreck will bring, and its theme, known ahead so its plate can be baked while
+// this one runs, and the new plate goes up the moment the lights change rather than seconds after
+function nextMachineSeed() { return cinematicMode ? CINE_SEED_B : (machine.seed*7 + 1) % 1e6 + 1; }
+function nextThemeIndex(seed) { return cinematicMode ? THEMES.findIndex(theme => theme.id === CINE_THEME_B) : pickThemeForSeed(seed, currentThemeIndex); }
+
+// bake the next plate in the quiet once a machine is built; under ?record plates bake at once, so it never needs to
+function bakeAhead()
+{
+    if (recordMode || plateBake || machineTime < rerollBusyUntil) return;
+    const seed = nextMachineSeed(), themeIndex = nextThemeIndex(seed);
+    if (plateAhead && plateAhead.seed === seed && plateAhead.theme === THEMES[themeIndex]) return;
+    plateAhead = undefined;
+    startPlateBake(seed, THEMES[themeIndex], false, true);
 }
 
 // The enamel that fills a wheel's sunk web: the web's own front face lifted a hair, as a mesh of its own, so it can
@@ -2490,7 +2513,11 @@ function rerollMachine(seed, assembleTime = ASSEMBLE_TIME, forceTheme = -1)
     currentThemeIndex = forceTheme >= 0 ? forceTheme % THEMES.length : pickThemeForSeed(seed, currentThemeIndex);
     applyThemeLighting(THEMES[currentThemeIndex]);
     makeScrews();
-    startPlateBake(seed, THEMES[currentThemeIndex]);
+    const theme = THEMES[currentThemeIndex], wanted = bake => bake && bake.seed === seed && bake.theme === theme;
+    if (wanted(plateAhead)) showPlate(plateAhead);
+    else if (wanted(plateBake)) plateBake.ahead = false, plateBake.budget = PLATE_RUSH_MS;
+    else startPlateBake(seed, theme);
+    plateAhead = undefined;
     machine = generateMachine(seed);
     // the first part appears only once the old machine is well clear in front of the plate
     const born = assemblySchedule(machine, machineTime + wait + DROP_TIME, assembleTime);
@@ -2918,7 +2945,7 @@ function updateWreck()
     if (turning || machineTime < rerollBusyUntil) return wreckedSince = -1;
     if (wreckedSince < 0) wreckedSince = machineTime;
     else if (machineTime - wreckedSince > 1.5 && !cinematicMode)
-        wreckedSince = -1, rerollMachine((machine.seed*7 + 1) % 1e6 + 1);
+        wreckedSince = -1, rerollMachine(nextMachineSeed());
 }
 
 // The camera looks at the plate a little from the side and above, so the layers stand apart, and drifts slowly. It
@@ -3067,12 +3094,12 @@ function gameUpdate()
         // keys 1-8 jump straight to a specific theme
         for (let k = 0; k < THEMES.length && k < 9; ++k)
             if (keyWasPressed('Digit' + (k + 1)))
-                rerollMachine(1 + Math.floor(Math.random()*1e6), ASSEMBLE_TIME, k);
+                rerollMachine(nextMachineSeed(), ASSEMBLE_TIME, k);
         if (freeCam) updateFreeCam();
         else if (mouseWasPressed(0)) pokeAt(mousePosScreen);
         // a new machine: right click, R, or a tap with two fingers
         if (mouseWasPressed(2) || keyWasPressed('KeyR') || twoFingerTap)
-            rerollMachine(1 + Math.floor(Math.random()*1e6));
+            rerollMachine(nextMachineSeed());
     }
     else
     {
@@ -3086,6 +3113,7 @@ function gameUpdate()
     }
     twoFingerTap = false;
     machineTime += dt;
+    bakeAhead();
     stepPlateBake();
     updateMachineObjects(machineTime);
     updateBelts(machineTime);
