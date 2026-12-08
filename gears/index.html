@@ -103,6 +103,9 @@ const TOOTH_RATE_MAX = 20;         // teeth a second past a point: faster than t
 const RATIO_MIN = .12;             // slower than this share of the drive's speed and a gear looks stuck
 const PART_TARGET = 70;
 const MOTORS_MIN = 2, MOTORS_MAX = 4; // independent sections, each with its own motor
+// Each section's teeth are its own size: the tooth outline scales with it, so a section of fine teeth can run beside
+// one of coarse ones. A gear of a size is the standard gear of its tooth count drawn that much bigger or smaller.
+const SECTION_SIZES = [.72, 1, 1.32];
 const STACK_CHANCE = .38;          // how often a new gear goes on top of an old one instead of beside it
 const LAYER_SHARE = [.36, .28, .21, .15]; // the share of a machine each layer holds, thinning toward the front
 // the most teeth a wheel may have on each layer: the front layers stay small and open so the ones under them show
@@ -209,9 +212,12 @@ function generateMachine(seed, target = PART_TARGET)
         parts.push({id: parts.length, ...part, section, layer, x, y, axle, group: 0, alive: true});
         return parts[parts.length - 1];
     };
-    const add = (teeth, x, y, layer, axle, parent, link, alpha, ratio, phase) => place({kind: 'gear', teeth,
-        r: gearPitchR(teeth), outerR: gearOuterR(teeth), style: styleFor(teeth, layer), ...accentFor(teeth),
+    const add = (teeth, x, y, layer, axle, parent, link, alpha, ratio, phase, k) => place({kind: 'gear', teeth, k,
+        r: gearPitchR(teeth)*k, outerR: gearOuterR(teeth)*k, style: styleFor(teeth, layer), ...accentFor(teeth),
         parent, link, alpha, ratio, phase}, x, y, layer, axle);
+    // the tooth size of a section, and the most teeth a gear of it may have on a layer, so its size stays the same
+    const sizeOf = section => machine.sections[section].k;
+    const layerTeeth = (layer, k) => Math.min(TEETH_MAX, Math.floor(LAYER_TEETH_MAX[layer]/k));
     const addPulley = (r, x, y, layer, axle, parent, link, alpha, ratio) => place({kind: 'pulley', teeth: 0, r,
         outerR: r + PULLEY_LIP, style: 'solid', accent: 'none', tone: 0, parent, link, alpha, ratio,
         phase: random()*2*Math.PI}, x, y, layer, axle);
@@ -222,11 +228,11 @@ function generateMachine(seed, target = PART_TARGET)
     // of a size. Over a pulley it is a wheel, so the belt has something to turn.
     const stack = (q, layer) =>
     {
-        const most = Math.min(LAYER_TEETH_MAX[layer], teethLimit(q.ratio));
+        const k = sizeOf(q.section), most = Math.min(layerTeeth(layer, k), teethLimit(q.ratio));
         const teeth = q.teeth >= 28 ? between(TEETH_MIN, 20) : between(q.teeth ? 28 : 20, Math.max(28, most));
         return teeth <= most && axles[q.axle].topLayer === q.layer &&
-            machineFits(machine, q.x, q.y, gearOuterR(teeth), layer, q.axle, -1) &&
-            add(teeth, q.x, q.y, layer, q.axle, q.id, 'axle', 0, q.ratio, random()*2*Math.PI);
+            machineFits(machine, q.x, q.y, gearOuterR(teeth)*k, layer, q.axle, -1) &&
+            add(teeth, q.x, q.y, layer, q.axle, q.id, 'axle', 0, q.ratio, random()*2*Math.PI, k);
     };
     // A belt: a pulley on the axle of a gear from the layer below takes the drive off it, and a band carries it to a
     // second pulley some way off, which turns the same way, faster or slower by their sizes. Both go in together
@@ -242,7 +248,7 @@ function generateMachine(seed, target = PART_TARGET)
             const reach = Math.max(outer1, outer2);
             if (Math.abs(ratio) < RATIO_MIN || Math.abs(ratio) > PULLEY_RATIO_MAX || d < outer1 + outer2 + .4 ||
                 !machineFits(machine, x, y, outer2, layer, -1, -1) || !beltClear(machine, q.x, q.y, x, y, reach, layer, q.axle) ||
-                !machineFits(machine, x, y, gearOuterR(22), layer + 1, -2, -1)) // and room over it for a wheel to turn
+                !machineFits(machine, x, y, gearOuterR(22)*sizeOf(q.section), layer + 1, -2, -1)) // and room over it for a wheel to turn
                 continue;
             const driver = addPulley(r1, q.x, q.y, layer, q.axle, q.id, 'axle', 0, q.ratio);
             const driven = addPulley(r2, x, y, layer, -1, driver.id, 'belt', alpha, ratio);
@@ -268,7 +274,7 @@ function generateMachine(seed, target = PART_TARGET)
                 !machineFits(machine, q.x, q.y, outer, layer, q.axle, -1) || !machineFits(machine, q.x, q.y, reach + .25, layer + 1, q.axle, -1))
                 continue;
             const nominal = q.ratio, shared = {style: 'solid', accent: 'none', tone: 0, alpha: 0};
-            const sun = place({...shared, kind: 'gear', teeth: Zs, r: gearPitchR(Zs), outerR: gearOuterR(Zs), parent: q.id,
+            const sun = place({...shared, kind: 'gear', teeth: Zs, k: 1, r: gearPitchR(Zs), outerR: gearOuterR(Zs), parent: q.id,
                 link: 'axle', ratio: q.ratio, phase: 0, planets: N, planetTeeth: Zp, setOf: -1}, q.x, q.y, layer, q.axle);
             sun.setOf = sun.id;
             place({...shared, kind: 'ringGear', teeth: Zr, r: gearPitchR(Zr), outerR: outer, parent: sun.id, link: 'ring',
@@ -410,16 +416,18 @@ function generateMachine(seed, target = PART_TARGET)
     // break in one leaves the others running. Each sits in its own part of the plate, and turns at its own speed,
     // one way or the other. A motor is a mainspring barrel: a big toothed drum.
     machine.sections = [];
-    const motors = MOTORS_MIN + Math.floor(random()*(MOTORS_MAX - MOTORS_MIN + 1));
+    const motors = MOTORS_MIN + Math.floor(random()*(MOTORS_MAX - MOTORS_MIN + 1)), sizeStart = Math.floor(random()*SECTION_SIZES.length);
     for (let k = 0, tries = 0; k < motors && tries < 400; ++tries)
     {
         // spread them out: the k-th motor in the k-th slice of the plate, left to right
-        const teeth = between(40, 56), outer = gearOuterR(teeth), slice = PLATE_W/motors;
+        // the sizes go round from a random start, so the first sections all differ; a barrel keeps much the same size
+        const size = SECTION_SIZES[(sizeStart + k) % SECTION_SIZES.length];
+        const teeth = Math.min(TEETH_MAX, Math.round(between(40, 56)/size)), outer = gearOuterR(teeth)*size, slice = PLATE_W/motors;
         const x = -PLATE_W/2 + slice*(k + .2 + .6*random()), y = (random() - .5)*(PLATE_H - 2*outer - 1);
         if (!machineFits(machine, x, y, outer + .4, 0, -1, -1)) continue;
         const speed = (random() < .5 ? -1 : 1)*(.6 + .7*random());
-        machine.sections.push({speed});
-        add(teeth, x, y, 0, -1, -1, 'drive', 0, speed, random()*2*Math.PI);
+        machine.sections.push({speed, k: size});
+        add(teeth, x, y, 0, -1, -1, 'drive', 0, speed, random()*2*Math.PI, size);
         Object.assign(parts[parts.length - 1], {section: k, motor: true, style: 'barrel', accent: 'none', tone: 0});
         ++k;
     }
@@ -476,16 +484,16 @@ function generateMachine(seed, target = PART_TARGET)
                 // beside a gear of this layer, leaning toward the newer ones so the layer reaches outward. The tooth
                 // count decides the speed, so only counts that keep it turning visibly are tried
                 const k = random(), q = hereHere[Math.min(hereHere.length - 1, Math.floor(hereHere.length*(1 - k*k*.7)))];
-                const most = Math.min(LAYER_TEETH_MAX[layer], Math.floor(Math.abs(q.ratio)*q.teeth/RATIO_MIN));
+                const size = q.k, most = Math.min(layerTeeth(layer, size), Math.floor(Math.abs(q.ratio)*q.teeth/RATIO_MIN));
                 const teeth = random() < .35 ? between(TEETH_MIN, 20) : between(20, Math.max(20, most));
                 if (teeth <= most)
                     for (let tries = 0; tries < 6 && !placed; ++tries)
                     {
-                        const alpha = random()*2*Math.PI, d = q.r + gearPitchR(teeth);
+                        const alpha = random()*2*Math.PI, d = q.r + gearPitchR(teeth)*size;
                         const x = q.x + d*Math.cos(alpha), y = q.y + d*Math.sin(alpha);
-                        if (!machineFits(machine, x, y, gearOuterR(teeth), layer, -1, q.id)) continue;
+                        if (!machineFits(machine, x, y, gearOuterR(teeth)*size, layer, -1, q.id)) continue;
                         placed = add(teeth, x, y, layer, -1, q.id, 'mesh', alpha, -q.ratio*q.teeth/teeth,
-                            meshPhase(q.phase, q.teeth, teeth, alpha));
+                            meshPhase(q.phase, q.teeth, teeth, alpha), size);
                     }
             }
             failed = placed ? 0 : failed + 1;
@@ -1040,7 +1048,7 @@ function shatterPlan(machine, id, seed, angle = 0)
     for (let k = 0; k < 6; ++k) sum += widths[k] = .6 + random();
     for (const q of machine.parts)
         if (q.alive && q.axle === p.axle && q.layer > p.layer) rMin = Math.max(rMin, q.outerR + .03);
-    const root = p.kind === 'gear' ? gearRootR(p.teeth) : p.kind === 'fork' || p.kind === 'balance' ? 0 : p.r, room = rMin < root - .12, inside = Math.max(rMin, AXLE_R*1.5);
+    const root = p.kind === 'gear' ? gearRootR(p.teeth)*(p.k || 1) : p.kind === 'fork' || p.kind === 'balance' ? 0 : p.r, room = rMin < root - .12, inside = Math.max(rMin, AXLE_R*1.5);
     for (let k = 0, a0 = random()*2*Math.PI; k < 6; ++k)
     {
         const a1 = a0 + widths[k]/sum*2*Math.PI, mid = (a0 + a1)/2 + angle;
@@ -1587,7 +1595,8 @@ function pawlState(wheel, pawl, theta)
         clear(mid) ? out = mid : inside = mid;
     }
     const tip = point(out, 1), local = Math.atan2(tip.y - wheel.y, tip.x - wheel.x) - theta;
-    return {tx: tip.x, ty: tip.y, angle: tip.a, tooth: Math.floor(local*RATCHET_TEETH/(2*Math.PI))};
+    const tooth = Math.floor(local*RATCHET_TEETH/(2*Math.PI)) % RATCHET_TEETH; // which tooth, whatever turn it is on
+    return {tx: tip.x, ty: tip.y, angle: tip.a, tooth: tooth < 0 ? tooth + RATCHET_TEETH : tooth};
 }
 function ratchetMeshData(hand, a0 = 0, a1 = 2*Math.PI, rMin = 0)
 {
@@ -1671,7 +1680,7 @@ function cinematicChain(machine, id)
 // and pulls back to show the whole of it for the end card.
 
 const CINE_LENGTH = 30, CINE_END_CARD = 27;
-const CINE_SEED_A = 11, CINE_SEED_B = 12; // picked by eye from stills
+const CINE_SEED_A = 49, CINE_SEED_B = 12; // picked by eye from stills
 const CINE_THEME_A = 'blackgold', CINE_THEME_B = 'anodized';
 const CINE_BREAK_AT = 11.5;        // the motor shatters
 const CINE_CHAIN = [13.6, 14.3, 15];  // three of its stopped gears burst
@@ -2689,10 +2698,11 @@ function updateMachineObjects(t)
         const angle = machineAngle(machine, p.id, t), at = partPosition(machine, p, t);
         o.pos3D = vec3(at.x, at.y, partZ(p) + offset);
         o.rotation3D = vec3(0, 0, angle);
-        if (offset || o.scale3D.x !== 1)
+        if (offset || o.scale3D.z !== 1 || o.scale3D.x !== (p.k || 1))
         {
             const k = clamp((1 - (p.bornAt - t)/DROP_TIME)*2.5, 0, 1);
-            o.scale3D = vec3(offset ? k*k*(3 - 2*k) : 1);
+            const grow = offset ? k*k*(3 - 2*k) : 1, size = p.k || 1;
+            o.scale3D = vec3(grow*size, grow*size, grow);
         }
         // a pawl dropping onto the next tooth: a click, seen as a couple of small sparks at its tip
         if (p.kind === 'pawl' && !offset)
@@ -2925,8 +2935,9 @@ function shatterOne(id)
         if (sector.big)
         {
             // a piece of the gear itself, cut along the sector's edges, starting exactly where it was
-            const data = partMeshData(p, sector.a0, sector.a1, sector.rMin), mesh = meshFromData(data);
+            const size = p.k || 1, data = partMeshData(p, sector.a0, sector.a1, sector.rMin/size), mesh = meshFromData(data);
             const o = new EngineObject3D(vec3(p.x, p.y, z), mesh);
+            o.scale3D = vec3(size, size, 1);
             o.rotation3D = vec3(0, 0, angle);
             setMetal(o, metal);
             if (p.accent === 'engraved') o.normalMap = finishMaps[partFinish(machine, p.id, metal)], o.normalScale = 1.2;

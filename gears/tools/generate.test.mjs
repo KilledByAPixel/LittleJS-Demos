@@ -63,8 +63,9 @@ for (let seed = 1; seed <= SEEDS; ++seed)
         if (['escape', 'fork', 'balance', 'genevaDriver', 'genevaStar', 'ringGear', 'planet', 'carrier', 'crank', 'conrod', 'slider', 'guide', 'ratchet', 'pawl', 'fly'].includes(p.kind)) continue; // their own tests look at these
         if (p.kind !== 'gear') { fail('a known kind', seed); continue; }
         if (!(p.teeth >= TEETH_MIN && p.teeth <= TEETH_MAX && p.teeth % 1 === 0)) fail('whole tooth counts in range', seed);
-        if (Math.abs(p.r - gearPitchR(p.teeth)) > 1e-12 || Math.abs(p.outerR - gearOuterR(p.teeth)) > 1e-12)
-            fail('radii follow tooth counts', seed);
+        if (p.k !== (p.setOf >= 0 ? 1 : m.sections[p.section].k)) fail('a gear has the tooth size of its section', seed);
+        if (Math.abs(p.r - gearPitchR(p.teeth)*p.k) > 1e-12 || Math.abs(p.outerR - gearOuterR(p.teeth)*p.k) > 1e-12)
+            fail('radii follow tooth counts and size', seed);
         if (!STYLES.includes(p.style)) fail('a known style', seed);
         // accents: a few wheels are engraved or filled with enamel, never the small pinions
         if (!['none', 'engraved', 'enamel'].includes(p.accent)) fail('a known accent', seed);
@@ -72,7 +73,7 @@ for (let seed = 1; seed <= SEEDS; ++seed)
         if (p.accent === 'enamel' ? !(p.tone >= 0 && p.tone < 3 && p.tone % 1 === 0) : p.tone !== 0) fail('enamel comes in three tones', seed);
         if (p.accent !== 'none') ++accented;
         // the upper layers stay light, so the layers under them show through: no wide wheels, no big blank discs
-        if (p.teeth > LAYER_TEETH_MAX[p.layer]) fail('wheels get smaller toward the front', seed);
+        if (p.teeth*p.k > LAYER_TEETH_MAX[p.layer] + 1e-9 || p.teeth > TEETH_MAX) fail('wheels get smaller toward the front', seed);
         if (p.layer && p.teeth >= 22 && p.style === 'solid') fail('no big solid wheel hides the layers under it', seed);
         if (p.teeth*Math.abs(p.ratio)*DRIVE_SPEED/(2*Math.PI) > TOOTH_RATE_MAX + 1e-9) fail('no gear strobes', seed);
         if (p.parent === -1)
@@ -85,6 +86,7 @@ for (let seed = 1; seed <= SEEDS; ++seed)
         {
             const d = Math.hypot(p.x - q.x, p.y - q.y), alpha = Math.atan2(p.y - q.y, p.x - q.x);
             if (p.layer !== q.layer || Math.abs(d - p.r - q.r) > 1e-9) fail('meshing gears sit at pitch distance on one layer', seed);
+            if (p.k !== q.k) fail('meshing gears have teeth of one size', seed);
             if (Math.abs(wrap(alpha - p.alpha)) > 1e-9) fail('alpha points from parent to child', seed);
             if (Math.abs(p.ratio + q.ratio*q.teeth/p.teeth) > 1e-9) fail('mesh ratio is minus the tooth ratio', seed);
             if (Math.abs(wrap((q.phase - alpha)*q.teeth + (p.phase - alpha - Math.PI)*p.teeth - Math.PI)) > 1e-6)
