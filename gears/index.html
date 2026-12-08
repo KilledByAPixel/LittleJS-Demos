@@ -364,6 +364,18 @@ function generateMachine(seed, target = PART_TARGET)
         }
     };
 
+    // A fan fly: two upright vanes on the axle of the fastest gear of the layer below that has room over it, an air
+    // brake that whirls. Its vanes stand out toward the camera, so nothing is built in front of it.
+    const fly = (below, layer) =>
+    {
+        const fast = below.filter(q => q.kind === 'gear' && Math.abs(q.ratio) >= 1.4 && axles[q.axle].topLayer === q.layer)
+            .sort((a, b) => Math.abs(b.ratio) - Math.abs(a.ratio));
+        for (const q of fast)
+            if (machineFits(machine, q.x, q.y, FLY_R, layer, q.axle, -1))
+                return place({kind: 'fly', teeth: 0, r: FLY_R, outerR: FLY_R, style: 'solid', accent: 'none', tone: 0,
+                    parent: q.id, link: 'axle', alpha: 0, ratio: q.ratio, phase: random()*Math.PI}, q.x, q.y, layer, q.axle);
+    };
+
     // The escapement: an escape wheel on the axle of a slow, small gear of the layer below, with its fork and
     // balance wheel set out in a line from it, wherever all three fit. The slowest gears are tried first.
     const escapement = (below, layer) =>
@@ -438,6 +450,8 @@ function generateMachine(seed, target = PART_TARGET)
         if (layer && layer < LAYER_COUNT - 1 && !parts.some(p => p.kind === 'genevaStar') && parts.length < target - 2 && geneva(below, layer)) ++count;
         // and a crank and piston, its disc on this layer and its rod and slider on the next
         if (layer < LAYER_COUNT - 1 && !parts.some(p => p.kind === 'crank') && parts.length < target - 4) count += crank(below, layer) || 0;
+        // a fan fly, on the upper layers, where it can be seen from the side as it whirls
+        if (layer >= 2 && !parts.some(p => p.kind === 'fly') && parts.length < target - 1 && fly(below, layer)) ++count;
         // and a ratchet
         if (layer && !parts.some(p => p.kind === 'ratchet') && parts.length < target - 2) count += ratchet(below, layer) || 0;
         // Sections grow evenly: most of the time the smallest one is grown, so no motor ends up driving the whole
@@ -1592,6 +1606,15 @@ function pawlMeshData()
         [[0, 0, .1, 0, PAWL_THICK + .02], [PAWL_LENGTH - .04, 0, .045, 0, PAWL_THICK]]);
 }
 
+// THE FAN FLY. Two thin vanes standing out from the plate on a fast axle, an air brake: in a striking train it holds
+// the speed down. It turns with its axle; seen a little from the side its vanes sweep round in depth.
+const FLY_R = .55, FLY_HEIGHT = .38, FLY_HALF = .014;
+function flyMeshData()
+{
+    return solidsData([[.07, FLY_R, -FLY_HALF, FLY_HALF, .02, FLY_HEIGHT], [-FLY_R, -.07, -FLY_HALF, FLY_HALF, .02, FLY_HEIGHT]],
+        [[0, 0, .08, 0, FLY_HEIGHT + .03]]);
+}
+
 // the ring as the wheel builder takes it: metal from its teeth out to its rim, no hub, no openings
 function ringGearMeshData(Zr, outer, a0 = 0, a1 = 2*Math.PI, rMin = 0)
 {
@@ -2089,7 +2112,7 @@ function partMeshData(p, a0, a1, rMin)
         p.kind === 'ringGear' ? ringGearMeshData(p.teeth, p.outerR, a0, a1, rMin) : p.kind === 'carrier' ? carrierMeshData(p.planets, p.r, a0, a1, rMin) :
         p.kind === 'genevaStar' ? genevaStarMeshData(p.slots, a0, a1, rMin) : p.kind === 'genevaDriver' ? genevaDriverMeshData(p.slots, a0, a1, rMin) :
         p.kind === 'crank' ? crankMeshData(a0, a1, rMin) : p.kind === 'conrod' ? rodMeshData() : p.kind === 'slider' ? sliderMeshData() :
-        p.kind === 'guide' ? guideMeshData() : p.kind === 'ratchet' ? ratchetMeshData(p.hand, a0, a1, rMin) : p.kind === 'pawl' ? pawlMeshData() :
+        p.kind === 'guide' ? guideMeshData() : p.kind === 'ratchet' ? ratchetMeshData(p.hand, a0, a1, rMin) : p.kind === 'pawl' ? pawlMeshData() : p.kind === 'fly' ? flyMeshData() :
         gearMeshData(p.teeth, p.style, a0, a1, rMin);
 }
 
@@ -2871,7 +2894,7 @@ function shatterPart(id)
 {
     const p = machine.parts[id];
     if (!p || !p.alive || !partObjects[id]) return;
-    if (p.link === 'escapement' || p.kind === 'planet') return popEscapementPart(id);
+    if (p.link === 'escapement' || p.kind === 'planet' || p.kind === 'fly') return popEscapementPart(id);
     if (p.setOf >= 0)
     {
         const members = machine.parts.filter(q => q.setOf === p.setOf && q.alive && q.id !== p.setOf);
