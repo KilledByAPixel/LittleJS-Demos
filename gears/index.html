@@ -3000,7 +3000,7 @@ function updateShards(dt)
         if (shard.delay > 0) { shard.delay -= dt; continue; } // a part of the old machine waiting its turn to leave
         if (clear)
         {
-            shard.vy -= SHARD_GRAVITY*dt;
+            shard.vy -= SHARD_GRAVITY*(shard.gravity ?? 1)*dt;
             const [sx, sy, sz] = shard.spin, turn = o.rotation3D;
             o.rotation3D = vec3(turn.x + sx*dt, turn.y + sy*dt, turn.z + sz*dt);
             o.pos3D = vec3(pos.x + shard.vx*dt, pos.y + shard.vy*dt, pos.z + shard.vz*dt);
@@ -3132,8 +3132,9 @@ function popScrew(screw)
 {
     const random = simRandom(plateScrews.indexOf(screw)*7 + machineTime*60);
     plateScrews.splice(plateScrews.indexOf(screw), 1);
-    // nothing stands over a screw, so once out it falls free at once, a small hop off the plate and down
-    launch(screw, random, 2.5, {unscrew: .5, free: true});
+    // once out it pops off toward the camera, as a gear's pieces do; nothing stands over a screw, so it is free to
+    // fall at once, but gently, so the pop reads before it drops away
+    launch(screw, random, 7, {unscrew: .5, free: true, gravity: .35});
     spawnSparks(screw.pos3D.x, screw.pos3D.y, .08, 6, rgb(.7, .85, 1));
 }
 
