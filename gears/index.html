@@ -3132,7 +3132,8 @@ function popScrew(screw)
 {
     const random = simRandom(plateScrews.indexOf(screw)*7 + machineTime*60);
     plateScrews.splice(plateScrews.indexOf(screw), 1);
-    launch(screw, random, 4, {unscrew: .5});
+    // nothing stands over a screw, so once out it falls free at once, a small hop off the plate and down
+    launch(screw, random, 2.5, {unscrew: .5, free: true});
     spawnSparks(screw.pos3D.x, screw.pos3D.y, .08, 6, rgb(.7, .85, 1));
 }
 
